@@ -9,7 +9,9 @@
 #include <arpa/inet.h>
 #include <pthread.h>
 #include <time.h>
+#include <errno.h> // For errno
 #include "../common/common.h"
+#include "../common/common_utils.h" // NEW: Include common utilities for file content parsing
 #include "ns_utils.h"
 
 // --- Global Data Stores ---
@@ -28,11 +30,19 @@ void free_client_info(void* data) { if(data) free(data); }
 void free_ss_info(void* data) { if(data) free(data); }
 void free_file_info(void* data); // Definition is in ns_utils.c
 AccessPermission get_permission(FileInfo* file, const char* username);
+void send_response(int sock, ErrorCode code, const char* message); // Helper for consistent responses
+
+// Command handlers
+void handle_client_register(int sock, const char* buffer, char* current_user);
+void handle_ss_register(int sock, const char* buffer);
 void handle_create(int sock, const char* buffer, const char* user);
 void handle_delete(int sock, const char* buffer, const char* user);
 void handle_view(int sock, const char* buffer, const char* user);
 void handle_info(int sock, const char* buffer, const char* user);
 void handle_access(int sock, const char* buffer, const char* user);
+void handle_read(int sock, const char* buffer, const char* user); // NEW
+void handle_write(int sock, const char* buffer, const char* user); // NEW
+void handle_list_users(int sock); // NEW
 
 // --- Main Connection Handler ---
 void *handle_connection(void *socket_desc) {
@@ -41,55 +51,45 @@ void *handle_connection(void *socket_desc) {
     char current_user[MAX_USERNAME_LEN] = {0};
     int read_size;
 
-    // Handle initial registration
-    if ((read_size = recv(sock, buffer, MAX_MSG_LEN, 0)) > 0) {
-        buffer[read_size] = '\0';
-        char command[32];
-        sscanf(buffer, "%s", command);
-
-        if (strcmp(command, CMD_CLIENT_REGISTER) == 0) {
-            sscanf(buffer, "%*s %s", current_user);
-            ClientInfo *new_client = malloc(sizeof(ClientInfo));
-            strcpy(new_client->username, current_user);
-            hm_put(client_map, current_user, new_client);
-            printf("INFO: Client '%s' registered.\n", current_user);
-        } else if (strcmp(command, CMD_SS_REGISTER) == 0) {
-            char ip[INET_ADDRSTRLEN];
-            int port;
-            sscanf(buffer, "%*s %s %d", ip, &port);
-
-            StorageServerInfo *new_ss = malloc(sizeof(StorageServerInfo));
-            strcpy(new_ss->ip_addr, ip);
-            new_ss->client_port = port;
-            new_ss->socket_fd = sock;
-            
-            char ss_key[256];
-            snprintf(ss_key, sizeof(ss_key), "%s:%d", ip, port);
-            hm_put(ss_map, ss_key, new_ss);
-
-            pthread_mutex_lock(&ss_list_lock);
-            if (ss_count < 100) ss_list[ss_count++] = new_ss;
-            pthread_mutex_unlock(&ss_list_lock);
-
-            printf("INFO: Storage Server %s registered.\n", ss_key);
-            // This thread now becomes the dedicated listener for this SS
-            // We don't free the socket descriptor, just the pointer to it.
-            free(socket_desc);
-            return 0; // End thread, socket is kept alive by SS logic
-        } else {
-             printf("WARN: Unrecognized registration. Closing.\n");
-             close(sock);
-             free(socket_desc);
-             return 0;
-        }
+    // --- NEW SIMPLIFIED REGISTRATION LOGIC ---
+    // Perform one initial read to get the registration command.
+    if ((read_size = recv(sock, buffer, MAX_MSG_LEN - 1, 0)) <= 0) {
+        if (read_size == 0) printf("INFO: Connection closed before registration.\n");
+        else perror("Initial recv failed");
+        close(sock);
+        free(socket_desc);
+        return 0;
     }
+    buffer[read_size] = '\0';
+
+    char command[32];
+    sscanf(buffer, "%s", command);
+
+    if (strcmp(command, CMD_CLIENT_REGISTER) == 0) {
+        handle_client_register(sock, buffer, current_user);
+        // After registration, the thread will continue below to the command loop.
+    } else if (strcmp(command, CMD_SS_REGISTER) == 0) {
+        handle_ss_register(sock, buffer);
+        // The SS handler has its own internal loop and does not return.
+        // The thread's job is done, so we clean up and exit.
+        free(socket_desc);
+        return 0;
+    } else {
+        printf("WARN: Unrecognized initial command '%s'. Closing connection.\n", command);
+        close(sock);
+        free(socket_desc);
+        return 0;
+    }
+    // --- END OF NEW LOGIC ---
 
     // Loop to handle further commands from a registered client
-    while ((read_size = recv(sock, buffer, MAX_MSG_LEN, 0)) > 0) {
+    while ((read_size = recv(sock, buffer, MAX_MSG_LEN - 1, 0)) > 0) {
         buffer[read_size] = '\0';
         char command[32];
         sscanf(buffer, "%s", command);
         
+        printf("DEBUG: Client '%s' received command: %s\n", current_user, buffer); // Log client command
+
         if (strcmp(command, CMD_CREATE) == 0) {
             handle_create(sock, buffer, current_user);
         } else if (strcmp(command, CMD_DELETE) == 0) {
@@ -100,16 +100,27 @@ void *handle_connection(void *socket_desc) {
             handle_info(sock, buffer, current_user);
         } else if (strcmp(command, CMD_ADDACCESS) == 0 || strcmp(command, CMD_REMACCESS) == 0) {
             handle_access(sock, buffer, current_user);
+        } else if (strcmp(command, CMD_READ) == 0) { // NEW
+            handle_read(sock, buffer, current_user);
+        } else if (strcmp(command, CMD_WRITE) == 0) { // NEW
+            handle_write(sock, buffer, current_user);
+        } else if (strcmp(command, CMD_LIST) == 0) { // NEW
+            handle_list_users(sock);
         }
-        // LIST command from Phase 1 can be added here if desired
+        // TODO: Add handlers for UNDO, STREAM, EXEC
+        else {
+            send_response(sock, ERR_INVALID_COMMAND, "Unknown command.");
+        }
     }
     
     // Cleanup on client disconnection
     if (read_size == 0) {
         printf("INFO: Client '%s' disconnected.\n", current_user);
         void* val = hm_get(client_map, current_user);
-        hm_remove(client_map, current_user);
-        free_client_info(val);
+        if (val) {
+            hm_remove(client_map, current_user);
+            free_client_info(val);
+        }
     } else if (read_size == -1) {
         perror("recv failed");
     }
@@ -121,18 +132,24 @@ void *handle_connection(void *socket_desc) {
 
 // --- Main Function ---
 int main() {
-    // Initialization... (same as Phase 1, but add file_map)
     client_map = hm_create();
     ss_map = hm_create();
     file_map = hm_create();
-    // ... rest of main is identical to Phase 1
-    int server_sock, new_sock;
+    
+    int server_sock;
     struct sockaddr_in server_addr;
-    socklen_t client_len = sizeof(struct sockaddr_in);
-
+    
     server_sock = socket(AF_INET, SOCK_STREAM, 0);
     if (server_sock == -1) { perror("Could not create socket"); return 1; }
     printf("Name Server socket created.\n");
+
+    // Allow socket reuse
+    int optval = 1;
+    if (setsockopt(server_sock, SOL_SOCKET, SO_REUSEADDR, &optval, sizeof(optval)) < 0) {
+        perror("setsockopt failed");
+        close(server_sock);
+        return 1;
+    }
 
     server_addr.sin_family = AF_INET;
     server_addr.sin_addr.s_addr = INADDR_ANY;
@@ -146,17 +163,29 @@ int main() {
     listen(server_sock, 10);
     printf("Name Server waiting for incoming connections...\n");
 
-    while ((new_sock = accept(server_sock, NULL, NULL))) {
-        printf("Connection accepted...\n");
+    while (1) {
+        int new_sock;
+        if ((new_sock = accept(server_sock, NULL, NULL)) < 0) {
+            perror("accept failed");
+            continue;
+        }
+        printf("Connection accepted (socket %d)...\n", new_sock);
         pthread_t conn_thread;
         int *new_sock_ptr = malloc(sizeof(int));
+        if (!new_sock_ptr) {
+            perror("Failed to allocate socket pointer");
+            close(new_sock);
+            continue;
+        }
         *new_sock_ptr = new_sock;
         if (pthread_create(&conn_thread, NULL, handle_connection, (void*) new_sock_ptr) < 0) {
             perror("Could not create thread");
             free(new_sock_ptr); close(new_sock);
         }
+        pthread_detach(conn_thread); // Detach thread to clean up resources automatically
     }
-    // ... cleanup ...
+    
+    // Cleanup (this part might not be reached in an infinite loop)
     hm_destroy(client_map, free_client_info);
     hm_destroy(ss_map, free_ss_info);
     hm_destroy(file_map, free_file_info);
@@ -167,19 +196,87 @@ int main() {
 
 // --- Command Handler Implementations ---
 
+void send_response(int sock, ErrorCode code, const char* message) {
+    char response[MAX_MSG_LEN];
+    snprintf(response, sizeof(response), "%s %d %s", (code == ERR_NONE ? RESP_SUCCESS : RESP_FAILURE), code, message);
+    send(sock, response, strlen(response), 0);
+    printf("LOG: Sent response to client %d: %s\n", sock, response);
+}
+
+void handle_client_register(int sock, const char* buffer, char* current_user) {
+    char command[32];
+    sscanf(buffer, "%s %s", command, current_user); // current_user is passed by reference
+
+    ClientInfo *new_client = malloc(sizeof(ClientInfo));
+    if (!new_client) {
+        perror("Failed to allocate ClientInfo");
+        send_response(sock, ERR_INTERNAL_SERVER_ERROR, "Failed to register client.");
+        return;
+    }
+    strcpy(new_client->username, current_user);
+    hm_put(client_map, current_user, new_client);
+    printf("INFO: Client '%s' registered (socket %d).\n", current_user, sock);
+    send_response(sock, ERR_NONE, "Client registered successfully.");
+}
+
+void handle_ss_register(int sock, const char* buffer) {
+    char command[32], ip[INET_ADDRSTRLEN], ss_key[256];
+    int port;
+    sscanf(buffer, "%s %s %d", command, ip, &port);
+
+    snprintf(ss_key, sizeof(ss_key), "%s:%d", ip, port);
+
+    // Check if SS already registered (e.g., reconnect)
+    StorageServerInfo *existing_ss = (StorageServerInfo*)hm_get(ss_map, ss_key);
+    if (existing_ss) {
+        printf("INFO: Storage Server %s re-registered. Updating socket FD to %d.\n", ss_key, sock);
+        existing_ss->nm_socket_fd = sock; // Update the socket FD
+        send_response(sock, ERR_NONE, "Storage Server re-registered successfully.");
+    } else {
+        StorageServerInfo *new_ss = malloc(sizeof(StorageServerInfo));
+        if (!new_ss) {
+            perror("Failed to allocate StorageServerInfo");
+            send_response(sock, ERR_INTERNAL_SERVER_ERROR, "Failed to register SS.");
+            return;
+        }
+        strcpy(new_ss->ip_addr, ip);
+        new_ss->client_port = port;
+        new_ss->nm_socket_fd = sock; // This is the socket for NM-SS communication
+        
+        hm_put(ss_map, ss_key, new_ss);
+
+        pthread_mutex_lock(&ss_list_lock);
+        if (ss_count < 100) { // Simple fixed-size list for SS
+            ss_list[ss_count++] = new_ss;
+            printf("INFO: Storage Server %s registered (socket %d). Total SS: %d.\n", ss_key, sock, ss_count);
+            send_response(sock, ERR_NONE, "Storage Server registered successfully.");
+        } else {
+            printf("WARN: Max storage servers reached. %s not added to round-robin list.\n", ss_key);
+            // Note: It's still in the hash map, but won't be picked for new files.
+            // A more robust implementation might reject the registration entirely.
+            send_response(sock, ERR_SS_UNAVAILABLE, "Max storage servers reached for round-robin.");
+        }
+        pthread_mutex_unlock(&ss_list_lock);
+    }
+    // The function's only job is to register the SS.
+    // The thread that called this function will now terminate.
+    // Communication will be handled by client threads as needed.
+}
+
+
 void handle_create(int sock, const char* buffer, const char* user) {
     char filename[MAX_PATH_LEN];
     sscanf(buffer, "%*s %s", filename);
 
     if (hm_get(file_map, filename)) {
-        send(sock, "FAILURE: File already exists.", 28, 0);
+        send_response(sock, ERR_FILE_EXISTS, "File already exists.");
         return;
     }
 
     pthread_mutex_lock(&ss_list_lock);
     if (ss_count == 0) {
         pthread_mutex_unlock(&ss_list_lock);
-        send(sock, "FAILURE: No storage servers available.", 38, 0);
+        send_response(sock, ERR_SS_UNAVAILABLE, "No storage servers available.");
         return;
     }
     StorageServerInfo* target_ss = ss_list[next_ss_idx];
@@ -188,24 +285,50 @@ void handle_create(int sock, const char* buffer, const char* user) {
 
     char req_msg[MAX_MSG_LEN];
     snprintf(req_msg, sizeof(req_msg), "%s %s", REQ_CREATE, filename);
-    send(target_ss->socket_fd, req_msg, strlen(req_msg), 0);
+    
+    // Send request to SS and wait for its response
+    if (send(target_ss->nm_socket_fd, req_msg, strlen(req_msg), 0) < 0) {
+        perror("Send REQ_CREATE to SS failed");
+        send_response(sock, ERR_INTERNAL_SERVER_ERROR, "Failed to communicate with storage server.");
+        return;
+    }
     
     char ss_resp[MAX_MSG_LEN];
-    if (recv(target_ss->socket_fd, ss_resp, sizeof(ss_resp), 0) > 0 && strncmp(ss_resp, RESP_SUCCESS, 7) == 0) {
-        FileInfo* new_file = malloc(sizeof(FileInfo));
-        strcpy(new_file->filename, filename);
-        strcpy(new_file->owner, user);
-        snprintf(new_file->ss_key, sizeof(new_file->ss_key), "%s:%d", target_ss->ip_addr, target_ss->client_port);
-        new_file->created_at = time(NULL);
-        new_file->modified_at = time(NULL);
-        new_file->size = 0;
-        new_file->acl_count = 0;
-        
-        hm_put(file_map, filename, new_file);
-        send(sock, "SUCCESS: File created.", 22, 0);
-        printf("INFO: File '%s' created by '%s' on SS %s.\n", filename, user, new_file->ss_key);
+    int read_size = recv(target_ss->nm_socket_fd, ss_resp, sizeof(ss_resp) - 1, 0);
+    if (read_size > 0) {
+        ss_resp[read_size] = '\0';
+        char ss_resp_cmd[32];
+        sscanf(ss_resp, "%s", ss_resp_cmd);
+
+        if (strcmp(ss_resp_cmd, RESP_SUCCESS) == 0) {
+            FileInfo* new_file = malloc(sizeof(FileInfo));
+            if (!new_file) {
+                perror("Failed to allocate FileInfo");
+                send_response(sock, ERR_INTERNAL_SERVER_ERROR, "Failed to create file metadata.");
+                return;
+            }
+            strcpy(new_file->filename, filename);
+            strcpy(new_file->owner, user);
+            snprintf(new_file->ss_key, sizeof(new_file->ss_key), "%s:%d", target_ss->ip_addr, target_ss->client_port);
+            new_file->created_at = time(NULL);
+            new_file->modified_at = new_file->created_at;
+            new_file->last_accessed_at = new_file->created_at;
+            strcpy(new_file->last_accessed_by, user);
+            new_file->size = 0;
+            new_file->word_count = 0;
+            new_file->sentence_count = 0;
+            new_file->acl_count = 0;
+            
+            hm_put(file_map, filename, new_file);
+            send_response(sock, ERR_NONE, "File created successfully.");
+            printf("INFO: File '%s' created by '%s' on SS %s.\n", filename, user, new_file->ss_key);
+        } else {
+            send_response(sock, ERR_INTERNAL_SERVER_ERROR, "Storage server failed to create file.");
+            printf("ERROR: SS %s:%d responded with: %s\n", target_ss->ip_addr, target_ss->client_port, ss_resp);
+        }
     } else {
-        send(sock, "FAILURE: Storage server could not create file.", 46, 0);
+        perror("recv from SS for REQ_CREATE failed");
+        send_response(sock, ERR_INTERNAL_SERVER_ERROR, "No response from storage server for create request.");
     }
 }
 
@@ -215,32 +338,48 @@ void handle_delete(int sock, const char* buffer, const char* user) {
 
     FileInfo* file = hm_get(file_map, filename);
     if (!file) {
-        send(sock, "FAILURE: File not found.", 24, 0);
+        send_response(sock, ERR_FILE_NOT_FOUND, "File not found.");
         return;
     }
     if (strcmp(file->owner, user) != 0) {
-        send(sock, "FAILURE: Access denied. Only the owner can delete.", 49, 0);
+        send_response(sock, ERR_ACCESS_DENIED, "Access denied. Only the owner can delete.");
         return;
     }
 
     StorageServerInfo* target_ss = hm_get(ss_map, file->ss_key);
     if (!target_ss) {
-         send(sock, "FAILURE: Internal error. Storage server not found.", 50, 0);
+         send_response(sock, ERR_INTERNAL_SERVER_ERROR, "Internal error. Storage server for file not found.");
          return;
     }
 
     char req_msg[MAX_MSG_LEN];
     snprintf(req_msg, sizeof(req_msg), "%s %s", REQ_DELETE, filename);
-    send(target_ss->socket_fd, req_msg, strlen(req_msg), 0);
+    
+    if (send(target_ss->nm_socket_fd, req_msg, strlen(req_msg), 0) < 0) {
+        perror("Send REQ_DELETE to SS failed");
+        send_response(sock, ERR_INTERNAL_SERVER_ERROR, "Failed to communicate with storage server.");
+        return;
+    }
 
     char ss_resp[MAX_MSG_LEN];
-    if (recv(target_ss->socket_fd, ss_resp, sizeof(ss_resp), 0) > 0 && strncmp(ss_resp, RESP_SUCCESS, 7) == 0) {
-        hm_remove(file_map, filename);
-        free_file_info(file);
-        send(sock, "SUCCESS: File deleted.", 22, 0);
-        printf("INFO: File '%s' deleted by '%s'.\n", filename, user);
+    int read_size = recv(target_ss->nm_socket_fd, ss_resp, sizeof(ss_resp) - 1, 0);
+    if (read_size > 0) {
+        ss_resp[read_size] = '\0';
+        char ss_resp_cmd[32];
+        sscanf(ss_resp, "%s", ss_resp_cmd);
+
+        if (strcmp(ss_resp_cmd, RESP_SUCCESS) == 0) {
+            hm_remove(file_map, filename);
+            free_file_info(file); // Free the FileInfo struct
+            send_response(sock, ERR_NONE, "File deleted successfully!");
+            printf("INFO: File '%s' deleted by '%s'.\n", filename, user);
+        } else {
+            send_response(sock, ERR_INTERNAL_SERVER_ERROR, "Storage server failed to delete file.");
+            printf("ERROR: SS %s responded with: %s\n", file->ss_key, ss_resp);
+        }
     } else {
-        send(sock, "FAILURE: Storage server could not delete file.", 46, 0);
+        perror("recv from SS for REQ_DELETE failed");
+        send_response(sock, ERR_INTERNAL_SERVER_ERROR, "No response from storage server for delete request.");
     }
 }
 
@@ -249,9 +388,14 @@ void handle_view(int sock, const char* buffer, const char* user) {
     int show_details = (strstr(buffer, "-l") != NULL);
     
     char response[MAX_MSG_LEN] = "";
+    char temp_line[MAX_MSG_LEN]; // Temporary buffer for each line
+
     if (show_details) {
-        strcat(response, "Filename              | Owner                 | Size\n");
-        strcat(response, "----------------------+-----------------------+----------\n");
+        snprintf(temp_line, sizeof(temp_line), "%-20s | %-6s | %-6s | %-20s | %-15s\n",
+                 "Filename", "Words", "Chars", "Last Access Time", "Owner");
+        strcat(response, temp_line);
+        snprintf(temp_line, sizeof(temp_line), "---------------------+--------+--------+----------------------+----------------\n");
+        strcat(response, temp_line);
     }
 
     pthread_mutex_lock(&file_map->lock);
@@ -260,20 +404,26 @@ void handle_view(int sock, const char* buffer, const char* user) {
         while(current) {
             FileInfo* file = (FileInfo*)current->value;
             if (show_all || get_permission(file, user) >= PERM_READ) {
-                char line[256];
                 if (show_details) {
-                    snprintf(line, sizeof(line), "%-21s | %-21s | %ld bytes\n", file->filename, file->owner, file->size);
+                    char last_access_time_str[20];
+                    strftime(last_access_time_str, sizeof(last_access_time_str), "%Y-%m-%d %H:%M", localtime(&file->last_accessed_at));
+                    snprintf(temp_line, sizeof(temp_line), "%-20s | %-6d | %-6ld | %-20s | %-15s\n",
+                             file->filename, file->word_count, file->size, last_access_time_str, file->owner);
                 } else {
-                    snprintf(line, sizeof(line), "%s\n", file->filename);
+                    snprintf(temp_line, sizeof(temp_line), "%s\n", file->filename);
                 }
-                strcat(response, line);
+                strcat(response, temp_line);
             }
             current = current->next;
         }
     }
     pthread_mutex_unlock(&file_map->lock);
 
-    send(sock, response, strlen(response), 0);
+    if (strlen(response) == 0) { // No files found or accessible
+        send_response(sock, ERR_NONE, "No files found or accessible.");
+    } else {
+        send_response(sock, ERR_NONE, response);
+    }
 }
 
 void handle_info(int sock, const char* buffer, const char* user) {
@@ -281,58 +431,82 @@ void handle_info(int sock, const char* buffer, const char* user) {
     sscanf(buffer, "%*s %s", filename);
 
     FileInfo* file = hm_get(file_map, filename);
-    if (!file || get_permission(file, user) < PERM_READ) {
-        send(sock, "FAILURE: File not found or access denied.", 42, 0);
+    if (!file) {
+        send_response(sock, ERR_FILE_NOT_FOUND, "File not found.");
+        return;
+    }
+    if (get_permission(file, user) < PERM_READ) {
+        send_response(sock, ERR_ACCESS_DENIED, "Access denied.");
         return;
     }
 
     char response[MAX_MSG_LEN];
-    char created_time[20], modified_time[20];
+    char created_time[20], modified_time[20], last_accessed_time[20];
     strftime(created_time, sizeof(created_time), "%Y-%m-%d %H:%M:%S", localtime(&file->created_at));
     strftime(modified_time, sizeof(modified_time), "%Y-%m-%d %H:%M:%S", localtime(&file->modified_at));
+    strftime(last_accessed_time, sizeof(last_accessed_time), "%Y-%m-%d %H:%M:%S", localtime(&file->last_accessed_at));
     
     snprintf(response, sizeof(response),
-        "File: %s\nOwner: %s\nSize: %ld bytes\nCreated: %s\nModified: %s\n",
-        file->filename, file->owner, file->size, created_time, modified_time);
+        "File: %s\nOwner: %s\nSize: %ld bytes\nWords: %d\nSentences: %d\nCreated: %s\nModified: %s\nLast Accessed: %s by %s\n",
+        file->filename, file->owner, file->size, file->word_count, file->sentence_count,
+        created_time, modified_time, last_accessed_time, file->last_accessed_by);
 
-    char access_list[1024] = "Access: ";
+    char access_list_str[1024] = "Access: ";
     char owner_perm[MAX_USERNAME_LEN + 6];
-    snprintf(owner_perm, sizeof(owner_perm), "%s (RW), ", file->owner);
-    strcat(access_list, owner_perm);
+    snprintf(owner_perm, sizeof(owner_perm), "%s (RW)", file->owner);
+    strcat(access_list_str, owner_perm);
     for (int i = 0; i < file->acl_count; i++) {
         char perm_str[MAX_USERNAME_LEN + 6];
-        snprintf(perm_str, sizeof(perm_str), "%s (%s), ", file->acl[i].username, file->acl[i].permission == PERM_WRITE ? "RW" : "R");
-        strcat(access_list, perm_str);
+        snprintf(perm_str, sizeof(perm_str), ", %s (%s)", file->acl[i].username, file->acl[i].permission == PERM_WRITE ? "RW" : "R");
+        strcat(access_list_str, perm_str);
     }
-    // Remove trailing comma and space
-    if (strlen(access_list) > 8) access_list[strlen(access_list) - 2] = '\0';
     
-    strcat(response, access_list);
-    send(sock, response, strlen(response), 0);
+    strcat(response, access_list_str);
+    send_response(sock, ERR_NONE, response);
+
+    // Update last accessed time and user
+    file->last_accessed_at = time(NULL);
+    strncpy(file->last_accessed_by, user, MAX_USERNAME_LEN - 1);
+    file->last_accessed_by[MAX_USERNAME_LEN - 1] = '\0';
 }
 
 void handle_access(int sock, const char* buffer, const char* user) {
-    char command[32], filename[MAX_PATH_LEN], target_user[MAX_USERNAME_LEN], flag[4];
+    char filename[MAX_PATH_LEN], target_user[MAX_USERNAME_LEN], flag[4];
     int is_add = (strncmp(buffer, CMD_ADDACCESS, strlen(CMD_ADDACCESS)) == 0);
     
     if (is_add) {
-        sscanf(buffer, "%*s %s %s %s", flag, filename, target_user);
+        // ADDACCESS -R <filename> <username> or ADDACCESS -W <filename> <username>
+        if (sscanf(buffer, "%*s %3s %s %s", flag, filename, target_user) != 3) {
+            send_response(sock, ERR_INVALID_ARGS, "Usage: ADDACCESS -R|-W <filename> <username>");
+            return;
+        }
     } else { // REMACCESS
-        sscanf(buffer, "%*s %s %s", filename, target_user);
+        // REMACCESS <filename> <username>
+        if (sscanf(buffer, "%*s %s %s", filename, target_user) != 2) {
+            send_response(sock, ERR_INVALID_ARGS, "Usage: REMACCESS <filename> <username>");
+            return;
+        }
     }
 
     FileInfo* file = hm_get(file_map, filename);
-    if (!file || strcmp(file->owner, user) != 0) {
-        send(sock, "FAILURE: File not found or you are not the owner.", 50, 0);
+    if (!file) {
+        send_response(sock, ERR_FILE_NOT_FOUND, "File not found.");
+        return;
+    }
+    if (strcmp(file->owner, user) != 0) {
+        send_response(sock, ERR_ACCESS_DENIED, "Access denied. You are not the owner.");
+        return;
+    }
+    if (strcmp(file->owner, target_user) == 0) {
+        send_response(sock, ERR_INVALID_ARGS, "Owner's permissions cannot be changed/removed.");
         return;
     }
     if (!hm_get(client_map, target_user)) {
-        send(sock, "FAILURE: Target user does not exist.", 35, 0);
+        send_response(sock, ERR_USER_NOT_FOUND, "Target user does not exist in the system.");
         return;
     }
 
-    // Lock file map for modification
-    pthread_mutex_lock(&file_map->lock);
+    pthread_mutex_lock(&file_map->lock); // Lock file map for modification
 
     int found_idx = -1;
     for (int i = 0; i < file->acl_count; i++) {
@@ -346,16 +520,15 @@ void handle_access(int sock, const char* buffer, const char* user) {
         AccessPermission perm = (strcmp(flag, "-W") == 0) ? PERM_WRITE : PERM_READ;
         if (found_idx != -1) { // User already in ACL, update permission
             file->acl[found_idx].permission = perm;
+            send_response(sock, ERR_NONE, "Access updated successfully.");
         } else if (file->acl_count < MAX_ACL_ENTRIES) { // Add new user to ACL
             strcpy(file->acl[file->acl_count].username, target_user);
             file->acl[file->acl_count].permission = perm;
             file->acl_count++;
+            send_response(sock, ERR_NONE, "Access granted successfully.");
         } else {
-            send(sock, "FAILURE: Access control list is full.", 38, 0);
-            pthread_mutex_unlock(&file_map->lock);
-            return;
+            send_response(sock, ERR_ACL_FULL, "Access control list is full for this file.");
         }
-        send(sock, "SUCCESS: Access granted.", 24, 0);
     } else { // REMACCESS
         if (found_idx != -1) {
             // Remove by shifting the rest of the list down
@@ -363,20 +536,109 @@ void handle_access(int sock, const char* buffer, const char* user) {
                 file->acl[i] = file->acl[i+1];
             }
             file->acl_count--;
-            send(sock, "SUCCESS: Access removed.", 24, 0);
+            send_response(sock, ERR_NONE, "Access removed successfully.");
         } else {
-            send(sock, "FAILURE: User not in access list.", 34, 0);
+            send_response(sock, ERR_INVALID_ARGS, "User not found in access list for this file.");
         }
     }
     
     pthread_mutex_unlock(&file_map->lock);
 }
 
+void handle_read(int sock, const char* buffer, const char* user) {
+    char filename[MAX_PATH_LEN];
+    sscanf(buffer, "%*s %s", filename);
+
+    FileInfo* file = hm_get(file_map, filename);
+    if (!file) {
+        send_response(sock, ERR_FILE_NOT_FOUND, "File not found.");
+        return;
+    }
+    if (get_permission(file, user) < PERM_READ) {
+        send_response(sock, ERR_ACCESS_DENIED, "Access denied.");
+        return;
+    }
+
+    StorageServerInfo* target_ss = hm_get(ss_map, file->ss_key);
+    if (!target_ss) {
+        send_response(sock, ERR_SS_UNAVAILABLE, "Storage server for file is offline.");
+        return;
+    }
+
+    // NM sends the SS connection info to the client
+    char response_msg[MAX_MSG_LEN];
+    snprintf(response_msg, sizeof(response_msg), "%s %s %d %s", RESP_SUCCESS, RESP_SS_CONN_INFO, target_ss->client_port, target_ss->ip_addr);
+    send(sock, response_msg, strlen(response_msg), 0);
+    printf("INFO: Sent SS connection info to client for READ '%s': %s:%d\n", filename, target_ss->ip_addr, target_ss->client_port);
+
+    // Update last accessed time and user
+    file->last_accessed_at = time(NULL);
+    strncpy(file->last_accessed_by, user, MAX_USERNAME_LEN - 1);
+    file->last_accessed_by[MAX_USERNAME_LEN - 1] = '\0';
+}
+
+void handle_write(int sock, const char* buffer, const char* user) {
+    char filename[MAX_PATH_LEN];
+    // The client will send the WRITE command to the NM, but the actual content
+    // and sentence/word indices will be handled directly with the SS.
+    // So, NM just needs to validate permissions and provide SS info.
+    sscanf(buffer, "%*s %s", filename);
+
+    FileInfo* file = hm_get(file_map, filename);
+    if (!file) {
+        send_response(sock, ERR_FILE_NOT_FOUND, "File not found.");
+        return;
+    }
+    if (get_permission(file, user) < PERM_WRITE) {
+        send_response(sock, ERR_ACCESS_DENIED, "Access denied. Write permission required.");
+        return;
+    }
+
+    StorageServerInfo* target_ss = hm_get(ss_map, file->ss_key);
+    if (!target_ss) {
+        send_response(sock, ERR_SS_UNAVAILABLE, "Storage server for file is offline.");
+        return;
+    }
+
+    // NM sends the SS connection info to the client
+    char response_msg[MAX_MSG_LEN];
+    snprintf(response_msg, sizeof(response_msg), "%s %s %d %s", RESP_SUCCESS, RESP_SS_CONN_INFO, target_ss->client_port, target_ss->ip_addr);
+    send(sock, response_msg, strlen(response_msg), 0);
+    printf("INFO: Sent SS connection info to client for WRITE '%s': %s:%d\n", filename, target_ss->ip_addr, target_ss->client_port);
+
+    // Update last accessed time and user (last modified will be updated by SS after actual write)
+    file->last_accessed_at = time(NULL);
+    strncpy(file->last_accessed_by, user, MAX_USERNAME_LEN - 1);
+    file->last_accessed_by[MAX_USERNAME_LEN - 1] = '\0';
+}
+
+void handle_list_users(int sock) {
+    char response[MAX_MSG_LEN] = "";
+    pthread_mutex_lock(&client_map->lock);
+    for (int i = 0; i < HASH_MAP_SIZE; i++) {
+        Node* current = client_map->buckets[i];
+        while(current) {
+            ClientInfo* client = (ClientInfo*)current->value;
+            strcat(response, client->username);
+            strcat(response, "\n");
+            current = current->next;
+        }
+    }
+    pthread_mutex_unlock(&client_map->lock);
+
+    if (strlen(response) == 0) {
+        send_response(sock, ERR_NONE, "No users currently registered.");
+    } else {
+        send_response(sock, ERR_NONE, response);
+    }
+}
+
+
 // --- Utility Functions ---
 
 AccessPermission get_permission(FileInfo* file, const char* username) {
     if (strcmp(file->owner, username) == 0) {
-        return PERM_WRITE;
+        return PERM_WRITE; // Owner always has full access
     }
     for (int i = 0; i < file->acl_count; i++) {
         if (strcmp(file->acl[i].username, username) == 0) {

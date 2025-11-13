@@ -1,3 +1,5 @@
+// File: docs++/storage_server/storage_server.c
+
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -5,19 +7,92 @@
 #include <sys/socket.h>
 #include <arpa/inet.h>
 #include <sys/stat.h> // For mkdir
+#include <pthread.h>
 #include "../common/common.h"
+#include "../common/common_utils.h"
+#include "ss_utils.h"
 
+// --- Configuration ---
 #define SS_IP "127.0.0.1"
 #define SS_CLIENT_PORT 9090
 #define STORAGE_DIR "ss_storage_9090" // Unique directory for this SS
 
-void listen_for_nm_commands(int nm_sock) {
+// --- Global Variables ---
+int nm_sock_global; // To allow client handlers to talk to NM if needed
+
+// --- Forward Declarations ---
+void* listen_for_nm_commands(void* arg);
+void* listen_for_clients(void* arg);
+void* handle_client_connection(void* socket_desc);
+
+// --- Main Function ---
+int main() {
+    // Create storage directory if it doesn't exist
+    mkdir(STORAGE_DIR, 0777);
+
+    // Initialize in-memory file cache from disk
+    ss_init(STORAGE_DIR);
+
+    printf("Storage Server starting...\n");
+    
+    // --- Connect to Name Server ---
+    struct sockaddr_in nm_addr;
+    nm_sock_global = socket(AF_INET, SOCK_STREAM, 0);
+    if (nm_sock_global == -1) { perror("Could not create NM socket"); return 1; }
+
+    nm_addr.sin_family = AF_INET;
+    nm_addr.sin_port = htons(NM_PORT);
+    if(inet_pton(AF_INET, NM_IP, &nm_addr.sin_addr) <= 0) {
+        perror("Invalid NM address"); close(nm_sock_global); return 1;
+    }
+
+    if (connect(nm_sock_global, (struct sockaddr *)&nm_addr, sizeof(nm_addr)) < 0) {
+        perror("Connect to Name Server failed"); close(nm_sock_global); return 1;
+    }
+    printf("Connected to Name Server.\n");
+
+    // --- Register with Name Server ---
+    char message[MAX_MSG_LEN];
+    snprintf(message, sizeof(message), "%s %s %d", CMD_SS_REGISTER, SS_IP, SS_CLIENT_PORT);
+    if (send(nm_sock_global, message, strlen(message), 0) < 0) {
+        perror("Send registration failed");
+        close(nm_sock_global);
+        return 1;
+    }
+    printf("Registration message sent.\n");
+
+    // --- Start Listener Threads ---
+    pthread_t nm_thread, client_thread;
+
+    // Thread 1: Listen for commands from the Name Server
+    if (pthread_create(&nm_thread, NULL, listen_for_nm_commands, (void*)&nm_sock_global) < 0) {
+        perror("Could not create NM listener thread"); return 1;
+    }
+
+    // Thread 2: Listen for connections from clients
+    if (pthread_create(&client_thread, NULL, listen_for_clients, NULL) < 0) {
+        perror("Could not create client listener thread"); return 1;
+    }
+
+    // Wait for threads to complete (they won't in this design)
+    pthread_join(nm_thread, NULL);
+    pthread_join(client_thread, NULL);
+
+    printf("Storage Server shutting down.\n");
+    close(nm_sock_global);
+    hm_destroy(file_cache, free_in_mem_file);
+    return 0;
+}
+
+// --- Thread for NM Communication ---
+void* listen_for_nm_commands(void* arg) {
+    int nm_sock = *(int*)arg;
     char buffer[MAX_MSG_LEN];
     int read_size;
 
     printf("Now listening for commands from the Name Server...\n");
 
-    while ((read_size = recv(nm_sock, buffer, sizeof(buffer), 0)) > 0) {
+    while ((read_size = recv(nm_sock, buffer, sizeof(buffer) - 1, 0)) > 0) {
         buffer[read_size] = '\0';
         char command[32], filename[MAX_PATH_LEN];
         sscanf(buffer, "%s %s", command, filename);
@@ -29,6 +104,12 @@ void listen_for_nm_commands(int nm_sock) {
             FILE* fp = fopen(filepath, "w");
             if (fp) {
                 fclose(fp);
+                // Create an empty in-memory representation
+                InMemFile* new_file = malloc(sizeof(InMemFile));
+                new_file->content = create_file_content();
+                new_file->undo_backup = NULL;
+                hm_put(file_cache, filename, new_file);
+
                 send(nm_sock, RESP_SUCCESS, strlen(RESP_SUCCESS), 0);
                 printf("CMD: Created file '%s'\n", filename);
             } else {
@@ -37,6 +118,11 @@ void listen_for_nm_commands(int nm_sock) {
             }
         } else if (strcmp(command, REQ_DELETE) == 0) {
             if (remove(filepath) == 0) {
+                // Remove from in-memory cache
+                void* val = hm_get(file_cache, filename);
+                hm_remove(file_cache, filename);
+                free_in_mem_file(val);
+
                 send(nm_sock, RESP_SUCCESS, strlen(RESP_SUCCESS), 0);
                 printf("CMD: Deleted file '%s'\n", filename);
             } else {
@@ -47,49 +133,90 @@ void listen_for_nm_commands(int nm_sock) {
     }
 
     if (read_size == 0) {
-        printf("Name Server disconnected.\n");
+        printf("Name Server disconnected. Shutting down.\n");
+        exit(1); // If NM goes down, SS should stop
     } else if (read_size == -1) {
         perror("recv from NM failed");
     }
-    close(nm_sock);
+    return NULL;
 }
 
+// --- Thread for Listening for Clients ---
+void* listen_for_clients(void* arg) {
+    int server_sock, client_sock;
+    struct sockaddr_in server_addr, client_addr;
+    socklen_t client_len = sizeof(struct sockaddr_in);
 
-int main() {
-    int nm_sock;
-    struct sockaddr_in nm_addr;
-    char message[MAX_MSG_LEN];
-    
-    // Create storage directory if it doesn't exist
-    mkdir(STORAGE_DIR, 0777);
+    server_sock = socket(AF_INET, SOCK_STREAM, 0);
+    if (server_sock == -1) { perror("Could not create client socket"); exit(1); }
 
-    printf("Storage Server starting...\n");
+    server_addr.sin_family = AF_INET;
+    server_addr.sin_addr.s_addr = INADDR_ANY;
+    server_addr.sin_port = htons(SS_CLIENT_PORT);
 
-    nm_sock = socket(AF_INET, SOCK_STREAM, 0);
-    if (nm_sock == -1) { perror("Could not create socket"); return 1; }
-
-    nm_addr.sin_family = AF_INET;
-    nm_addr.sin_port = htons(NM_PORT);
-    if(inet_pton(AF_INET, NM_IP, &nm_addr.sin_addr) <= 0) {
-        perror("Invalid address"); close(nm_sock); return 1;
+    if (bind(server_sock, (struct sockaddr *)&server_addr, sizeof(server_addr)) < 0) {
+        perror("Client listener bind failed"); exit(1);
     }
 
-    if (connect(nm_sock, (struct sockaddr *)&nm_addr, sizeof(nm_addr)) < 0) {
-        perror("Connect to Name Server failed"); close(nm_sock); return 1;
+    listen(server_sock, 10);
+    printf("Storage Server listening for clients on port %d...\n", SS_CLIENT_PORT);
+
+    while ((client_sock = accept(server_sock, (struct sockaddr *)&client_addr, &client_len))) {
+        char client_ip[INET_ADDRSTRLEN];
+        inet_ntop(AF_INET, &client_addr.sin_addr, client_ip, INET_ADDRSTRLEN);
+        printf("Accepted connection from client %s:%d\n", client_ip, ntohs(client_addr.sin_port));
+
+        pthread_t conn_thread;
+        int *new_sock_ptr = malloc(sizeof(int));
+        *new_sock_ptr = client_sock;
+        if (pthread_create(&conn_thread, NULL, handle_client_connection, (void*) new_sock_ptr) < 0) {
+            perror("Could not create client handler thread");
+            free(new_sock_ptr);
+        }
+        pthread_detach(conn_thread); // Detach thread for automatic cleanup
     }
-    printf("Connected to Name Server.\n");
 
-    snprintf(message, sizeof(message), "%s %s %d", CMD_SS_REGISTER, SS_IP, SS_CLIENT_PORT);
-    if (send(nm_sock, message, strlen(message), 0) < 0) {
-        perror("Send registration failed");
-        close(nm_sock);
-        return 1;
+    if (client_sock < 0) {
+        perror("Client accept failed");
     }
-    printf("Registration message sent.\n");
+    return NULL;
+}
 
-    // After registering, this SS is now dedicated to listening for commands from the NM
-    listen_for_nm_commands(nm_sock);
+// --- Thread for Handling a Single Client Connection ---
+void* handle_client_connection(void* socket_desc) {
+    int sock = *(int*)socket_desc;
+    char buffer[MAX_MSG_LEN];
+    int read_size;
 
-    printf("Storage Server shutting down.\n");
-    return 0;
+    // The first message from the client determines the operation
+    if ((read_size = recv(sock, buffer, sizeof(buffer) - 1, 0)) > 0) {
+        buffer[read_size] = '\0';
+        char command[32], filename[MAX_PATH_LEN];
+    int sentence_num; // NEW
+    // Now parse all three parts
+    sscanf(buffer, "%s %s %d", command, filename, &sentence_num);
+
+    printf("LOG: Client request on socket %d: %s\n", sock, buffer);
+
+    if (strcmp(command, "READ") == 0) {
+        handle_client_read(sock, filename);
+    } else if (strcmp(command, "WRITE") == 0) {
+        // Pass the parsed sentence_num to the handler
+        handle_client_write(sock, filename, sentence_num, nm_sock_global);
+    } else if (strcmp(command, "UNDO") == 0) {
+            // handle_client_undo(sock, filename);
+        } else {
+            send(sock, "FAILURE Invalid command for direct SS connection.", 49, 0);
+        }
+    }
+
+    if (read_size == 0) {
+        printf("Client on socket %d disconnected.\n", sock);
+    } else if (read_size == -1) {
+        perror("recv from client failed");
+    }
+
+    close(sock);
+    free(socket_desc);
+    return NULL;
 }

@@ -5,6 +5,7 @@
 #include <string.h>
 #include "ns_utils.h"
 #include "../common/common.h"
+#include "../common/common_utils.h" // NEW: For free_file_content if needed
 
 // Simple hash function
 unsigned int hash(const char *key) {
@@ -37,7 +38,7 @@ void hm_put(HashMap *map, const char *key, void *value) {
     Node *current = map->buckets[index];
     while (current) {
         if (strcmp(current->key, key) == 0) {
-            // Key already exists, update value (caller must free old value)
+            // Key already exists, update value (caller must free old value if applicable)
             current->value = value;
             pthread_mutex_unlock(&map->lock);
             return;
@@ -47,7 +48,18 @@ void hm_put(HashMap *map, const char *key, void *value) {
 
     // Key does not exist, create new node
     Node *new_node = (Node*) malloc(sizeof(Node));
+    if (!new_node) {
+        perror("Failed to allocate hash map node");
+        pthread_mutex_unlock(&map->lock);
+        return;
+    }
     new_node->key = strdup(key);
+    if (!new_node->key) {
+        perror("Failed to duplicate key string");
+        free(new_node);
+        pthread_mutex_unlock(&map->lock);
+        return;
+    }
     new_node->value = value;
     new_node->next = map->buckets[index];
     map->buckets[index] = new_node;
@@ -125,7 +137,8 @@ void hm_destroy(HashMap *map, void (*free_value)(void*)) {
 void free_file_info(void* info) {
     if (info) {
         // FileInfo itself is a single block of memory, so just free is enough.
-        // If ACL entries were dynamically allocated, we would free them here.
+        // If FileInfo contained a pointer to FileContent, we would free it here.
+        // For NM, FileInfo does NOT contain FileContent directly.
         free(info);
     }
 }

@@ -7,9 +7,10 @@
 #include <sys/socket.h>
 #include <arpa/inet.h>
 #include "../common/common.h"
+#include "client_utils.h"
 
 int main() {
-    int sock;
+    int nm_sock;
     struct sockaddr_in nm_addr;
     char username[MAX_USERNAME_LEN];
     char message[MAX_MSG_LEN];
@@ -20,32 +21,47 @@ int main() {
     fgets(username, MAX_USERNAME_LEN, stdin);
     username[strcspn(username, "\n")] = 0;
 
-    sock = socket(AF_INET, SOCK_STREAM, 0);
-    if (sock == -1) {
+    nm_sock = socket(AF_INET, SOCK_STREAM, 0);
+    if (nm_sock == -1) {
         perror("Could not create socket"); return 1;
     }
 
     nm_addr.sin_family = AF_INET;
     nm_addr.sin_port = htons(NM_PORT);
     if(inet_pton(AF_INET, NM_IP, &nm_addr.sin_addr) <= 0) {
-        perror("Invalid address"); close(sock); return 1;
+        perror("Invalid address"); close(nm_sock); return 1;
     }
 
-    if (connect(sock, (struct sockaddr *)&nm_addr, sizeof(nm_addr)) < 0) {
-        perror("Connect to Name Server failed"); close(sock); return 1;
+    if (connect(nm_sock, (struct sockaddr *)&nm_addr, sizeof(nm_addr)) < 0) {
+        perror("Connect to Name Server failed"); close(nm_sock); return 1;
     }
     printf("Connected to Name Server as '%s'.\n", username);
 
+    // --- Register with Name Server ---
     snprintf(message, sizeof(message), "%s %s", CMD_CLIENT_REGISTER, username);
-    if (send(sock, message, strlen(message), 0) < 0) {
-        perror("Send registration failed"); close(sock); return 1;
+    if (send(nm_sock, message, strlen(message), 0) < 0) {
+        perror("Send registration failed"); close(nm_sock); return 1;
+    }
+    // Wait for registration confirmation
+    int read_size = recv(nm_sock, server_reply, sizeof(server_reply) - 1, 0);
+    if (read_size > 0) {
+        server_reply[read_size] = '\0';
+        printf("Name Server: %s\n", server_reply);
     }
 
-    printf("You can now enter commands (e.g., LIST). Type 'exit' to quit.\n");
+    printf("\nYou can now enter commands. Type 'exit' to quit.\n");
+    printf("Examples:\n");
+    printf("  VIEW [-a] [-l]\n");
+    printf("  CREATE <filename>\n");
+    printf("  READ <filename>\n");
+    printf("  WRITE <filename> <sentence_number>\n");
+    printf("  INFO <filename>\n");
+    printf("  LIST\n\n");
+
     while (1) {
         printf("> ");
         if (fgets(user_input, sizeof(user_input), stdin) == NULL) {
-            break;
+            break; // EOF
         }
         user_input[strcspn(user_input, "\n")] = 0;
 
@@ -56,26 +72,66 @@ int main() {
         if(strlen(user_input) == 0) continue; // Ignore empty input
 
         // Send the command to the Name Server
-        if (send(sock, user_input, strlen(user_input), 0) < 0) {
-            perror("Send failed");
+        if (send(nm_sock, user_input, strlen(user_input), 0) < 0) {
+            perror("Send to NM failed");
             break;
         }
 
-        // Receive and print the reply from the server
-        int read_size = recv(sock, server_reply, sizeof(server_reply) - 1, 0);
+        // --- Receive and Process Reply from Name Server ---
+        read_size = recv(nm_sock, server_reply, sizeof(server_reply) - 1, 0);
         if (read_size > 0) {
             server_reply[read_size] = '\0';
-            printf("Server Response:\n---\n%s---\n", server_reply);
+
+            // Parse the response from the Name Server
+            char status[32], response_type[32];
+            // int error_code, ss_port;
+            // char ss_ip[INET_ADDRSTRLEN];
+            // char response_message[MAX_MSG_LEN];
+            int ss_port;
+            char ss_ip[INET_ADDRSTRLEN];
+
+            // Check for SUCCESS/FAILURE header
+            sscanf(server_reply, "%s", status);
+
+            if (strcmp(status, RESP_SUCCESS) == 0) {
+                // Check if the response contains SS connection info
+                sscanf(server_reply, "%*s %s", response_type);
+                if (strcmp(response_type, RESP_SS_CONN_INFO) == 0) {
+                    // Format: SUCCESS SS_CONN_INFO <port> <ip>
+                    sscanf(server_reply, "%*s %*s %d %s", &ss_port, ss_ip);
+
+                    char command_type[32];
+                    sscanf(user_input, "%s", command_type);
+
+                    if (strcmp(command_type, "READ") == 0) {
+                        char filename[MAX_PATH_LEN];
+                        sscanf(user_input, "%*s %s", filename);
+                        handle_read_from_ss(filename, ss_ip, ss_port);
+                    } else if (strcmp(command_type, "WRITE") == 0) {
+                        char filename[MAX_PATH_LEN];
+                        sscanf(user_input, "%*s %s", filename);
+                        handle_write_to_ss(filename, user_input, ss_ip, ss_port);
+                    }
+                    
+                } else {
+                    // It's a simple success message, print it
+                    // Format: SUCCESS <error_code> <message>
+                    printf("Server Response:\n---\n%s\n---\n", server_reply);
+                }
+            } else { // It's a FAILURE or other direct message
+                printf("Server Response:\n---\n%s\n---\n", server_reply);
+            }
+
         } else if (read_size == 0) {
-            printf("Server closed the connection.\n");
+            printf("Name Server closed the connection.\n");
             break;
         } else {
-            perror("recv failed");
+            perror("recv from NM failed");
             break;
         }
     }
 
     printf("Disconnecting from Name Server.\n");
-    close(sock);
+    close(nm_sock);
     return 0;
 }
