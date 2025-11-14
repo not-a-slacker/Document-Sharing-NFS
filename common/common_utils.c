@@ -97,21 +97,17 @@ void insert_word_into_sentence(SentenceNode* sentence, int index, const char* wo
         if (sentence->tail_word == NULL) { // Sentence was empty
             sentence->tail_word = newNode;
         }
-    } else if (index == sentence->word_count) { // Insert at tail (append)
-        if (sentence->tail_word) {
-            sentence->tail_word->next = newNode;
-        }
-        sentence->tail_word = newNode;
-        if (sentence->head_word == NULL) { // Sentence was empty
-            sentence->head_word = newNode;
-        }
-    } else { // Insert in middle
+    } else { // Insert at middle or tail
         WordNode* current = sentence->head_word;
+        // Traverse to the node *before* the insertion point
         for (int i = 0; i < index - 1; i++) {
             current = current->next;
         }
         newNode->next = current->next;
         current->next = newNode;
+        if (newNode->next == NULL) { // We inserted at the tail
+            sentence->tail_word = newNode;
+        }
     }
     sentence->word_count++;
 }
@@ -361,8 +357,8 @@ char* file_content_to_string(FileContent* file_content) {
         free(sentence_str); // Free the temporary string
 
         if (current_sentence->next) {
-            strcat(result, "\n"); // Add newline between sentences
-        }
+        strcat(result, " "); // Add a space between sentences
+}
         current_sentence = current_sentence->next;
     }
     return result;
@@ -401,6 +397,37 @@ int count_chars_in_file_content(FileContent* file_content) {
     return count;
 }
 
+SentenceNode* unlink_sentence_from_file(FileContent* file_content, int index) {
+if (!file_content || index < 0 || index >= file_content->sentence_count) {
+return NULL; // Invalid index or null file content
+}
+SentenceNode* temp = NULL;
+if (index == 0) { // Unlink head
+    temp = file_content->head_sentence;
+    file_content->head_sentence = file_content->head_sentence->next;
+    if (file_content->head_sentence == NULL) { // File became empty
+        file_content->tail_sentence = NULL;
+    }
+} else {
+    SentenceNode* current = file_content->head_sentence;
+    for (int i = 0; i < index - 1; i++) {
+        current = current->next;
+    }
+    temp = current->next;
+    current->next = temp->next;
+    if (temp == file_content->tail_sentence) { // Unlinked tail
+        file_content->tail_sentence = current;
+    }
+}
+file_content->sentence_count--;
+file_content->word_count -= temp->word_count;
+
+// IMPORTANT: We do NOT free the node, we return it.
+temp->next = NULL; // Detach the unlinked node completely
+return temp;
+}
+
+
 
 // --- Sentence Segmentation (NEW) ---
 
@@ -424,93 +451,49 @@ FileContent* parse_string_to_file_content(const char* raw_content) {
         return NULL;
     }
 
-    char* line_saveptr;
-    char* line = strtok_r(content_copy, "\n", &line_saveptr);
-
-    while (line != NULL) {
-        char* word_saveptr;
-        char* word_token = strtok_r(line, " ", &word_saveptr);
-        
-        SentenceNode* current_sentence = create_sentence_node();
-        if (!current_sentence) {
-            free(content_copy);
-            free_file_content(file_content);
-            return NULL;
-        }
-
-        while (word_token != NULL) {
-            // Check for sentence delimiters within the word
-            // "e.g." or "Umm... ackchually!"
-            char* ptr = word_token;
-            char* start_of_word = ptr;
-            
-            while (*ptr != '\0') {
-                if (is_sentence_delimiter(*ptr) && ptr > start_of_word) {
-                    // Delimiter found, and it's not the very first char of the current token
-                    // This means we need to split the current token into a word and a delimiter/new sentence start
-                    
-                    // Add the part before the delimiter as a word
-                    char temp_word[MAX_WORD_LEN];
-                    strncpy(temp_word, start_of_word, ptr - start_of_word);
-                    temp_word[ptr - start_of_word] = '\0';
-                    if (strlen(temp_word) > 0) { // Only add if not empty
-                        add_word_to_sentence(current_sentence, temp_word);
-                    }
-
-                    // Now handle the delimiter itself as part of a word or new sentence
-                    // The problem states: "Yes, every period (or question / exclamation mark) is a sentence delimiter, even if it is in the middle of a word like “e.g.” or “Umm… ackchually!”"
-                    // This implies "e.g." should be treated as "e.g." (one word) and it ends a sentence.
-                    // "Umm... ackchually!" should be "Umm..." (word 1) "ackchually!" (word 2) and word 2 ends a sentence.
-                    // The current parsing logic for `strtok_r` on " " will give "e.g." as one token.
-                    // It will give "Umm..." and "ackchually!" as separate tokens if there's a space.
-                    // If the delimiter is part of the word, the word itself ends the sentence.
-                    // So, the `strtok_r` on spaces is sufficient for words.
-                    // The key is *when* to consider a sentence complete.
-
-                    // If the *last character* of the *current word_token* is a delimiter,
-                    // then the sentence ends with this word.
-                    // We will handle this after adding the full word_token.
-                    break; // Exit inner loop, process next token
-                }
-                ptr++;
-            }
-            
-            // Add the full word_token to the current sentence
-            if (strlen(word_token) > 0) { // Only add if not empty
-                add_word_to_sentence(current_sentence, word_token);
-            }
-            
-            // Check if the last character of the added word is a delimiter
-            if (current_sentence->tail_word && strlen(current_sentence->tail_word->word) > 0) {
-                char last_char = current_sentence->tail_word->word[strlen(current_sentence->tail_word->word) - 1];
-                if (is_sentence_delimiter(last_char)) {
-                    // This sentence is complete. Add it to the file content and start a new one.
-                    add_sentence_to_file(file_content, current_sentence);
-                    current_sentence = create_sentence_node(); // Start new sentence
-                    if (!current_sentence) { // Handle allocation failure
-                        free(content_copy);
-                        free_file_content(file_content); // Free partially built file content
-                        return NULL;
-                    }
-                }
-            }
-            
-            word_token = strtok_r(NULL, " ", &word_saveptr);
-        }
-
-        // After processing all words in a line, if current_sentence is not empty,
-        // it means it didn't end with a delimiter or it's the last line.
-        // Add it to the file content.
-        if (current_sentence->head_word != NULL) {
-            add_sentence_to_file(file_content, current_sentence);
-        } else {
-            // If the sentence is empty, free the node created for it
-            pthread_mutex_destroy(&current_sentence->lock);
-            free(current_sentence);
-        }
-        
-        line = strtok_r(NULL, "\n", &line_saveptr);
+    SentenceNode* current_sentence = create_sentence_node();
+    if (!current_sentence) {
+        free(content_copy);
+        free_file_content(file_content);
+        return NULL;
     }
+
+    char* word_saveptr;
+    char* word_token = strtok_r(content_copy, " \n\t", &word_saveptr);
+    int last_token_ended_sentence = 0; // <-- NEW FLAG
+
+    while (word_token != NULL) {
+        last_token_ended_sentence = 0; // Reset flag for each new token
+        if (strlen(word_token) > 0) {
+            add_word_to_sentence(current_sentence, word_token);
+
+            char last_char = word_token[strlen(word_token) - 1];
+            if (is_sentence_delimiter(last_char)) {
+                add_sentence_to_file(file_content, current_sentence);
+                current_sentence = create_sentence_node();
+                if (!current_sentence) {
+                    free(content_copy);
+                    free_file_content(file_content);
+                    return NULL;
+                }
+                last_token_ended_sentence = 1; // <-- SET FLAG
+            }
+        }
+        word_token = strtok_r(NULL, " \n\t", &word_saveptr);
+    }
+
+    // --- NEW, CORRECTED FINAL LOGIC ---
+    // If the last token we saw ended a sentence, then the current_sentence is a valid,
+    // new (but empty) sentence that we must keep.
+    // Also, keep the current_sentence if it has content (for files that don't end with a delimiter).
+    if (last_token_ended_sentence || current_sentence->head_word != NULL) {
+        add_sentence_to_file(file_content, current_sentence);
+    } else {
+        // Otherwise, the original string was empty or only whitespace. Free the unused node.
+        pthread_mutex_destroy(&current_sentence->lock);
+        free(current_sentence);
+    }
+    // --- END OF NEW LOGIC ---
 
     free(content_copy);
     return file_content;

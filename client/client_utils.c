@@ -108,6 +108,8 @@ void handle_write_to_ss(const char* filename, const char* user_input, const char
 
     // --- Send initial WRITE command with sentence number to SS ---
     snprintf(command, sizeof(command), "WRITE %s %d", filename, sentence_num);
+
+     printf("[CLIENT DEBUG] Sending initial command: '%s'\n", command); // <-- ADD
     if (send(ss_sock, command, strlen(command), 0) < 0) {
         perror("Send WRITE to SS failed");
         close(ss_sock);
@@ -115,14 +117,17 @@ void handle_write_to_ss(const char* filename, const char* user_input, const char
     }
 
     // --- Wait for sentence lock confirmation from SS ---
+    printf("[CLIENT DEBUG] Waiting for lock confirmation...\n"); // <-- ADD
     int read_size = recv(ss_sock, server_reply, sizeof(server_reply) - 1, 0);
+    printf("[CLIENT DEBUG] Received lock confirmation.\n"); // <-- ADD
     if (read_size <= 0) {
         printf("Failed to get lock confirmation from SS.\n");
         close(ss_sock);
         return;
     }
     server_reply[read_size] = '\0';
-    printf("SS Response: %s\n", server_reply);
+server_reply[strcspn(server_reply, "\n")] = 0; // Trim the newline
+printf("SS Response: %s\n", server_reply);
 
     if (strncmp(server_reply, "SUCCESS", 7) != 0) {
         printf("Could not acquire sentence lock. Aborting WRITE.\n");
@@ -143,6 +148,7 @@ void handle_write_to_ss(const char* filename, const char* user_input, const char
         if (strlen(write_input) == 0) continue;
 
         // Send the input to the SS
+         printf("[CLIENT DEBUG] Sending update: '%s'\n", write_input); // <-- ADD
         if (send(ss_sock, write_input, strlen(write_input), 0) < 0) {
             perror("Send word update to SS failed");
             break;
@@ -152,11 +158,19 @@ void handle_write_to_ss(const char* filename, const char* user_input, const char
             break; // Exit loop
         }
 
+
+
         // Wait for ACK from SS for the word update
+       printf("[CLIENT DEBUG] Waiting for ACK...\n"); // <-- ADD
         read_size = recv(ss_sock, server_reply, sizeof(server_reply) - 1, 0);
+        printf("[CLIENT DEBUG] Received ACK.\n"); // <-- ADD
         if (read_size > 0) {
             server_reply[read_size] = '\0';
-            // Optionally print ACK or handle errors from SS
+server_reply[strcspn(server_reply, "\n")] = 0; // Trim the newline
+// Optionally print ACK or handle errors from SS
+if (strncmp(server_reply, "FAILURE", 7) == 0) {
+    printf("SS Error: %s\n", server_reply);
+}
         } else {
             printf("Connection to SS lost during write.\n");
             break;
@@ -164,10 +178,14 @@ void handle_write_to_ss(const char* filename, const char* user_input, const char
     }
 
     // --- Get final confirmation from SS ---
+    printf("[CLIENT DEBUG] Waiting for final confirmation...\n"); // <-- ADD
     read_size = recv(ss_sock, server_reply, sizeof(server_reply) - 1, 0);
+    printf("[CLIENT DEBUG] Received final confirmation.\n"); // <-- ADD
+
     if (read_size > 0) {
         server_reply[read_size] = '\0';
-        printf("Final SS Response: %s\n", server_reply);
+server_reply[strcspn(server_reply, "\n")] = 0; // Trim the newline
+printf("Final SS Response: %s\n", server_reply);
     } else {
         printf("Did not receive final confirmation from SS.\n");
     }

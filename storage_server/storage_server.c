@@ -8,6 +8,7 @@
 #include <arpa/inet.h>
 #include <sys/stat.h> // For mkdir
 #include <pthread.h>
+#include <netinet/tcp.h> // <--- ADD THIS HEADER
 #include "../common/common.h"
 #include "../common/common_utils.h"
 #include "ss_utils.h"
@@ -15,7 +16,7 @@
 // --- Configuration ---
 #define SS_IP "127.0.0.1"
 #define SS_CLIENT_PORT 9090
-#define STORAGE_DIR "ss_storage_9090" // Unique directory for this SS
+// #define STORAGE_DIR "ss_storage_9090" // Unique directory for this SS
 
 // --- Global Variables ---
 int nm_sock_global; // To allow client handlers to talk to NM if needed
@@ -162,19 +163,27 @@ void* listen_for_clients(void* arg) {
     printf("Storage Server listening for clients on port %d...\n", SS_CLIENT_PORT);
 
     while ((client_sock = accept(server_sock, (struct sockaddr *)&client_addr, &client_len))) {
-        char client_ip[INET_ADDRSTRLEN];
-        inet_ntop(AF_INET, &client_addr.sin_addr, client_ip, INET_ADDRSTRLEN);
-        printf("Accepted connection from client %s:%d\n", client_ip, ntohs(client_addr.sin_port));
+    char client_ip[INET_ADDRSTRLEN];
+    inet_ntop(AF_INET, &client_addr.sin_addr, client_ip, INET_ADDRSTRLEN);
+    printf("Accepted connection from client %s:%d\n", client_ip, ntohs(client_addr.sin_port));
 
-        pthread_t conn_thread;
-        int *new_sock_ptr = malloc(sizeof(int));
-        *new_sock_ptr = client_sock;
-        if (pthread_create(&conn_thread, NULL, handle_client_connection, (void*) new_sock_ptr) < 0) {
-            perror("Could not create client handler thread");
-            free(new_sock_ptr);
-        }
-        pthread_detach(conn_thread); // Detach thread for automatic cleanup
+    // --- NEW: DISABLE NAGLE'S ALGORITHM ---
+    int flag = 1;
+    if (setsockopt(client_sock, IPPROTO_TCP, TCP_NODELAY, (char *)&flag, sizeof(int)) < 0) {
+        perror("setsockopt(TCP_NODELAY) failed");
+        // Continue without it, but it might hang
     }
+    // --- END OF NEW BLOCK ---
+
+    pthread_t conn_thread;
+    int *new_sock_ptr = malloc(sizeof(int));
+    *new_sock_ptr = client_sock;
+    if (pthread_create(&conn_thread, NULL, handle_client_connection, (void*) new_sock_ptr) < 0) {
+        perror("Could not create client handler thread");
+        free(new_sock_ptr);
+    }
+    pthread_detach(conn_thread); // Detach thread for automatic cleanup
+}
 
     if (client_sock < 0) {
         perror("Client accept failed");

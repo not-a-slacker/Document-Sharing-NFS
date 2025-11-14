@@ -153,90 +153,149 @@ void handle_client_read(int client_sock, const char* filename) {
 void handle_client_write(int client_sock, const char* filename, int sentence_num, int nm_sock) {
     char buffer[MAX_MSG_LEN];
     int read_size;
-    // The sentence_num is now passed as an argument, so we remove the recv() block.
 
     InMemFile* file = (InMemFile*)hm_get(file_cache, filename);
     if (!file) {
-        send(client_sock, "FAILURE File not found on this server.", 37, 0);
+        send(client_sock, "FAILURE File not found on this server.\n", 38, 0);
         return;
     }
 
     SentenceNode* target_sentence = get_sentence_at_index(file->content, sentence_num);
 
-// --- NEW LOGIC TO HANDLE APPENDING ---
-// Check if the user is trying to write to the next available sentence index
-// (e.g., index 0 for an empty file, or index 3 for a file with 3 sentences).
-if (!target_sentence && sentence_num == file->content->sentence_count) {
-    printf("LOG: Appending new sentence at index %d for file '%s'.\n", sentence_num, filename);
-    SentenceNode* new_sentence = create_sentence_node();
-    if (!new_sentence) {
-        send(client_sock, "FAILURE 10 Internal server error: could not create sentence.", 62, 0);
+    // --- CORRECTED LOGIC FOR EMPTY FILES ---
+    if (!target_sentence && sentence_num == 0 && file->content->sentence_count == 0) {
+        printf("LOG: Creating first sentence for empty file '%s'.\n", filename);
+        SentenceNode* new_sentence = create_sentence_node();
+        if (!new_sentence) {
+            send(client_sock, "FAILURE 10 Internal server error: could not create sentence.\n", 63, 0);
+            return;
+        }
+        add_sentence_to_file(file->content, new_sentence);
+        target_sentence = new_sentence;
+    } 
+    else if (!target_sentence) {
+        char err_msg[100];
+        snprintf(err_msg, sizeof(err_msg), "FAILURE %d Sentence index out of range.\n", ERR_SENTENCE_INDEX_OUT_OF_RANGE);
+        send(client_sock, err_msg, strlen(err_msg), 0);
         return;
     }
-    add_sentence_to_file(file->content, new_sentence);
-    target_sentence = new_sentence; // This is now our valid target
-} 
-// If it's still NULL after the append check, then the index is truly out of range.
-else if (!target_sentence) {
-    char err_msg[100];
-    snprintf(err_msg, sizeof(err_msg), "FAILURE %d Sentence index out of range.", ERR_SENTENCE_INDEX_OUT_OF_RANGE);
-    send(client_sock, err_msg, strlen(err_msg), 0);
-    return;
-}
-// --- END OF NEW LOGIC ---
+    // --- END OF CORRECTED LOGIC ---
 
     // Lock the sentence
-    printf("LOG: Locking sentence %d of file '%s'.\n", sentence_num, filename);
+    printf("[SERVER DEBUG] Locking sentence %d...\n", sentence_num);
     pthread_mutex_lock(&target_sentence->lock);
-    send(client_sock, "SUCCESS Sentence locked. Ready for word updates.", 49, 0);
+    
+    printf("[SERVER DEBUG] Sending lock confirmation...\n");
+    send(client_sock, "SUCCESS Sentence locked. Ready for word updates.\n", 50, 0);
+    printf("[SERVER DEBUG] Sent lock confirmation.\n");
+
+    // --- ROBUST WRITE LOGIC ---
 
     // Loop to receive word updates until "ETIRW"
-    while ((read_size = recv(client_sock, buffer, sizeof(buffer) - 1, 0)) > 0) {
+    while (1) {
+        printf("[SERVER DEBUG] Waiting for client update...\n");
+        read_size = recv(client_sock, buffer, sizeof(buffer) - 1, 0);
+        printf("[SERVER DEBUG] Received client update.\n");
+
+        if (read_size <= 0) {
+            printf("[SERVER DEBUG] Client disconnected or recv error. Unlocking sentence.\n");
+            pthread_mutex_unlock(&target_sentence->lock); // IMPORTANT: Unlock before exiting
+            return;
+        }
+        
         buffer[read_size] = '\0';
+        printf("[SERVER DEBUG] Client sent: '%s'\n", buffer);
         
         if (strcmp(buffer, "ETIRW") == 0) {
             break; // Exit loop on ETIRW
         }
 
         int word_index;
-        char word_content[MAX_WORD_LEN];
-        sscanf(buffer, "%d %[^\n]", &word_index, word_content);
-
-        // TODO: Handle sentence splitting if word_content contains delimiters.
-        // For now, assume a simple word update.
+        char word_content[MAX_WORD_LEN * 10]; // Allow for multi-word input
+        if (sscanf(buffer, "%d %[^\n]", &word_index, word_content) != 2) {
+            send(client_sock, "FAILURE Invalid format. Use: <index> <content>\n", 48, 0);
+            continue;
+        }
 
         if (word_index < 0 || word_index > target_sentence->word_count) {
-             send(client_sock, "FAILURE Word index out of range.", 32, 0);
+             send(client_sock, "FAILURE Word index out of range.\n", 33, 0);
              continue;
         }
 
-        // Replace or Insert logic
-        if (word_index < target_sentence->word_count) {
-            // Replace existing word
-            replace_word_in_sentence(target_sentence, word_index, word_content);
-        } else {
-            // Insert new word at the end of the sentence
-            add_word_to_sentence(target_sentence, word_content);
+        // Tokenize the multi-word input and insert each word
+        char* saveptr;
+        char* new_word = strtok_r(word_content, " ", &saveptr);
+        while (new_word != NULL) {
+            insert_word_into_sentence(target_sentence, word_index, new_word);
+            word_index++; // Increment index for the next word in the same input line
+            new_word = strtok_r(NULL, " ", &saveptr);
         }
-        send(client_sock, "ACK", 3, 0); // Acknowledge the word update
+        
+        printf("[SERVER DEBUG] Sending ACK...\n");
+        send(client_sock, "ACK\n", 4, 0);
+        printf("[SERVER DEBUG] Sent ACK.\n");
     }
 
-    // Unlock the sentence
+    // --- RE-PARSE THE MODIFIED SENTENCE ---
+    char* modified_sentence_str = sentence_to_string(target_sentence);
+    FileContent* reparsed_content = parse_string_to_file_content(modified_sentence_str);
+    free(modified_sentence_str);
+
+    SentenceNode* original_node_to_free = NULL;
+
+    if (reparsed_content && reparsed_content->head_sentence) {
+        int original_sentence_index = -1;
+        SentenceNode* current = file->content->head_sentence;
+        for (int i = 0; current != NULL; i++) {
+            if (current == target_sentence) {
+                original_sentence_index = i;
+                break;
+            }
+            current = current->next;
+        }
+
+        if (original_sentence_index != -1) {
+            // First, UNLINK the old sentence node without freeing it.
+            original_node_to_free = unlink_sentence_from_file(file->content, original_sentence_index);
+
+            // Now, insert the newly parsed sentences back into the file
+            int insert_index = original_sentence_index;
+            SentenceNode* sentence_to_insert = reparsed_content->head_sentence;
+            while (sentence_to_insert) {
+                SentenceNode* next = sentence_to_insert->next;
+                sentence_to_insert->next = NULL;
+                insert_sentence_into_file(file->content, insert_index, sentence_to_insert);
+                insert_index++;
+                sentence_to_insert = next;
+            }
+            reparsed_content->head_sentence = NULL; 
+        }
+    }
+    free_file_content(reparsed_content);
+
+    // --- END OF RE-PARSE LOGIC ---
+
+    // Unlock the original sentence's mutex (it's safe, memory is not freed yet)
+    printf("[SERVER DEBUG] Unlocking sentence %d...\n", sentence_num);
     pthread_mutex_unlock(&target_sentence->lock);
-    printf("LOG: Unlocked sentence %d of file '%s'.\n", sentence_num, filename);
+    printf("[SERVER DEBUG] Unlocked sentence %d.\n", sentence_num);
+
+    // NOW it is safe to free the original sentence node's memory
+    if (original_node_to_free) {
+        pthread_mutex_destroy(&original_node_to_free->lock);
+        free_word_list(original_node_to_free->head_word);
+        free(original_node_to_free);
+    }
 
     // Persist changes to disk
     char filepath[MAX_PATH_LEN];
-    // This assumes a global STORAGE_DIR variable is accessible or passed down.
-    // For now, let's hardcode it to match storage_server.c
-    snprintf(filepath, sizeof(filepath), "ss_storage_9090/%s", filename); 
+    snprintf(filepath, sizeof(filepath), "%s/%s", STORAGE_DIR, filename); 
+    
+    printf("[SERVER DEBUG] Sending final confirmation...\n");
     if (save_file_to_disk(filepath, file) == 0) {
-        send(client_sock, "SUCCESS Write complete and saved.", 32, 0);
+        send(client_sock, "SUCCESS Write complete and saved.\n", 33, 0);
     } else {
-        send(client_sock, "FAILURE Could not save file to disk.", 37, 0);
+        send(client_sock, "FAILURE Could not save file to disk.\n", 38, 0);
     }
-
-    // TODO: Send metadata update to Name Server
-    // This requires a new command, e.g., "UPDATE_META <filename> <word_count> <char_count> ..."
-    // For now, this step is omitted.
+    printf("[SERVER DEBUG] Sent final confirmation.\n");
 }

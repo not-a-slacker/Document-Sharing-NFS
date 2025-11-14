@@ -26,6 +26,8 @@ void free_file_content(FileContent* file_content);
 SentenceNode* get_sentence_at_index(FileContent* file_content, int index);
 void insert_sentence_into_file(FileContent* file_content, int index, SentenceNode* new_sentence);
 void delete_sentence_from_file(FileContent* file_content, int index);
+// NEW function that removes a node from the list without freeing it.
+SentenceNode* unlink_sentence_from_file(FileContent* file_content, int index);
 char* file_content_to_string(FileContent* file_content); // Converts entire file content to a single string
 int count_words_in_file_content(FileContent* file_content);
 int count_chars_in_file_content(FileContent* file_content);
@@ -33,6 +35,9 @@ int count_chars_in_file_content(FileContent* file_content);
 // --- Sentence Segmentation (NEW) ---
 // This function will take a raw string and parse it into a linked list of sentences
 FileContent* parse_string_to_file_content(const char* raw_content);
+
+// Helper to check if a character is a sentence delimiter (ADD THIS LINE)
+int is_sentence_delimiter(char c);
 
 // --- Error Handling Utility ---
 const char* get_error_message(ErrorCode code);
