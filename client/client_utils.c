@@ -8,6 +8,8 @@
 #include <arpa/inet.h>
 #include "../common/common.h"
 #include "client_utils.h"
+#include <time.h>   // For nanosleep
+#include <errno.h>  // For errno
 
 void handle_read_from_ss(const char* filename, const char* ss_ip, int ss_port) {
     int ss_sock;
@@ -191,5 +193,124 @@ printf("Final SS Response: %s\n", server_reply);
     }
 
     printf("--- Disconnected from Storage Server ---\n");
+    close(ss_sock);
+}
+
+void handle_undo_on_ss(const char* filename, const char* ss_ip, int ss_port) {
+    int ss_sock;
+    struct sockaddr_in ss_addr;
+    char command[MAX_MSG_LEN];
+    char server_reply[MAX_MSG_LEN];
+
+    // --- Connect to Storage Server ---
+    ss_sock = socket(AF_INET, SOCK_STREAM, 0);
+    if (ss_sock == -1) {
+        perror("Could not create SS socket");
+        return;
+    }
+
+    ss_addr.sin_family = AF_INET;
+    ss_addr.sin_port = htons(ss_port);
+    if(inet_pton(AF_INET, ss_ip, &ss_addr.sin_addr) <= 0) {
+        perror("Invalid SS address");
+        close(ss_sock);
+        return;
+    }
+
+    if (connect(ss_sock, (struct sockaddr *)&ss_addr, sizeof(ss_addr)) < 0) {
+        perror("Connect to Storage Server failed");
+        close(ss_sock);
+        return;
+    }
+    printf("--- Connected to Storage Server for UNDO ---\n");
+
+    // --- Send UNDO command to SS ---
+    snprintf(command, sizeof(command), "UNDO %s", filename);
+    if (send(ss_sock, command, strlen(command), 0) < 0) {
+        perror("Send UNDO to SS failed");
+        close(ss_sock);
+        return;
+    }
+
+    // --- Receive the reply from the SS ---
+    int read_size = recv(ss_sock, server_reply, sizeof(server_reply) - 1, 0);
+    if (read_size > 0) {
+        server_reply[read_size] = '\0';
+        printf("SS Response: %s", server_reply);
+    } else {
+        printf("Did not receive confirmation from SS.\n");
+    }
+
+    printf("--- Disconnected from Storage Server ---\n");
+    close(ss_sock);
+}
+
+
+
+void handle_stream_from_ss(const char* filename, const char* ss_ip, int ss_port) {
+    int ss_sock;
+    struct sockaddr_in ss_addr;
+    char command[MAX_MSG_LEN];
+    char recv_buffer[MAX_MSG_LEN];
+    char word_buffer[MAX_MSG_LEN] = {0}; // Buffer to assemble words
+    int word_buffer_len = 0;
+
+    // --- Connect to Storage Server ---
+    ss_sock = socket(AF_INET, SOCK_STREAM, 0);
+    // ... (socket creation and connection logic is the same as other handlers)
+    if (ss_sock == -1) { perror("Could not create SS socket"); return; }
+    ss_addr.sin_family = AF_INET;
+    ss_addr.sin_port = htons(ss_port);
+    if(inet_pton(AF_INET, ss_ip, &ss_addr.sin_addr) <= 0) { perror("Invalid SS address"); close(ss_sock); return; }
+    if (connect(ss_sock, (struct sockaddr *)&ss_addr, sizeof(ss_addr)) < 0) { perror("Connect to Storage Server failed"); close(ss_sock); return; }
+    printf("--- Connected to Storage Server for STREAM ---\n");
+
+    // --- Send STREAM command to SS ---
+    snprintf(command, sizeof(command), "STREAM %s", filename);
+    if (send(ss_sock, command, strlen(command), 0) < 0) {
+        perror("Send STREAM to SS failed");
+        close(ss_sock);
+        return;
+    }
+
+    // --- Receive and process the stream ---
+    int read_size;
+    while ((read_size = recv(ss_sock, recv_buffer, sizeof(recv_buffer) - 1, 0)) > 0) {
+        recv_buffer[read_size] = '\0';
+        
+        // Append received data to our word buffer
+        strncat(word_buffer, recv_buffer, sizeof(word_buffer) - word_buffer_len - 1);
+        word_buffer_len += read_size;
+
+        // Process all complete words (delimited by space) in the buffer
+        char* space_ptr;
+        while ((space_ptr = strchr(word_buffer, ' ')) != NULL) {
+            *space_ptr = '\0'; // Temporarily terminate the string at the space
+
+            printf("%s ", word_buffer);
+            fflush(stdout); // Ensure the word is printed immediately
+
+            // Wait for 0.1 seconds(on server side 100ms delay is implemented)
+            // usleep(100000);
+
+            // Move the rest of the buffer to the beginning
+            int remaining_len = strlen(space_ptr + 1);
+            memmove(word_buffer, space_ptr + 1, remaining_len + 1); // +1 for null terminator
+            word_buffer_len = remaining_len;
+        }
+    }
+
+    // Check how the loop ended
+    if (read_size == 0) {
+        // If there's any leftover text in the buffer, print it
+        if (word_buffer_len > 0) {
+            printf("%s", word_buffer);
+        }
+        printf("\n--- Stream finished ---\n");
+    } else if (read_size < 0) {
+        // A real error occurred
+        printf("\n--- Stream interrupted: %s ---\n", strerror(errno));
+    }
+
     close(ss_sock);
 }

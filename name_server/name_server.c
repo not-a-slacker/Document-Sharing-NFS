@@ -43,6 +43,9 @@ void handle_access(int sock, const char* buffer, const char* user);
 void handle_read(int sock, const char* buffer, const char* user); // NEW
 void handle_write(int sock, const char* buffer, const char* user); // NEW
 void handle_list_users(int sock); // NEW
+void handle_undo(int sock, const char* buffer, const char* user); // NEW
+void handle_stream(int sock, const char* buffer, const char* user); // NEW
+void handle_exec(int sock, const char* buffer, const char* user); // NEW
 
 // --- Main Connection Handler ---
 void *handle_connection(void *socket_desc) {
@@ -104,10 +107,16 @@ void *handle_connection(void *socket_desc) {
             handle_read(sock, buffer, current_user);
         } else if (strcmp(command, CMD_WRITE) == 0) { // NEW
             handle_write(sock, buffer, current_user);
+        }else if (strcmp(command, CMD_UNDO) == 0) { 
+            handle_undo(sock, buffer, current_user);
+        }else if (strcmp(command, CMD_STREAM) == 0) { 
+            handle_stream(sock, buffer, current_user);
         } else if (strcmp(command, CMD_LIST) == 0) { // NEW
             handle_list_users(sock);
         }
-        // TODO: Add handlers for UNDO, STREAM, EXEC
+        else if (strcmp(command, CMD_EXEC) == 0) { 
+            handle_exec(sock, buffer, current_user);
+        }
         else {
             send_response(sock, ERR_INVALID_COMMAND, "Unknown command.");
         }
@@ -646,4 +655,147 @@ AccessPermission get_permission(FileInfo* file, const char* username) {
         }
     }
     return PERM_NONE;
+}
+
+void handle_undo(int sock, const char* buffer, const char* user) {
+    char filename[MAX_PATH_LEN];
+    sscanf(buffer, "%*s %s", filename);
+
+    FileInfo* file = hm_get(file_map, filename);
+    if (!file) {
+        send_response(sock, ERR_FILE_NOT_FOUND, "File not found.");
+        return;
+    }
+    // UNDO is a modification, so it requires write permission.
+    if (get_permission(file, user) < PERM_WRITE) {
+        send_response(sock, ERR_ACCESS_DENIED, "Access denied. Write permission required to undo.");
+        return;
+    }
+
+    StorageServerInfo* target_ss = hm_get(ss_map, file->ss_key);
+    if (!target_ss) {
+        send_response(sock, ERR_SS_UNAVAILABLE, "Storage server for file is offline.");
+        return;
+    }
+
+    // Redirect client to the storage server, same as for READ/WRITE
+    char response_msg[MAX_MSG_LEN];
+    snprintf(response_msg, sizeof(response_msg), "%s %s %d %s", RESP_SUCCESS, RESP_SS_CONN_INFO, target_ss->client_port, target_ss->ip_addr);
+    send(sock, response_msg, strlen(response_msg), 0);
+    printf("INFO: Sent SS connection info to client for UNDO '%s': %s:%d\n", filename, target_ss->ip_addr, target_ss->client_port);
+
+    // Update last accessed time and user
+    file->last_accessed_at = time(NULL);
+    strncpy(file->last_accessed_by, user, MAX_USERNAME_LEN - 1);
+    file->last_accessed_by[MAX_USERNAME_LEN - 1] = '\0';
+}
+
+void handle_stream(int sock, const char* buffer, const char* user) {
+    char filename[MAX_PATH_LEN];
+    sscanf(buffer, "%*s %s", filename);
+
+    FileInfo* file = hm_get(file_map, filename);
+    if (!file) {
+        send_response(sock, ERR_FILE_NOT_FOUND, "File not found.");
+        return;
+    }
+    if (get_permission(file, user) < PERM_READ) {
+        send_response(sock, ERR_ACCESS_DENIED, "Access denied.");
+        return;
+    }
+
+    StorageServerInfo* target_ss = hm_get(ss_map, file->ss_key);
+    if (!target_ss) {
+        send_response(sock, ERR_SS_UNAVAILABLE, "Storage server for file is offline.");
+        return;
+    }
+
+    // Redirect client to the storage server
+    char response_msg[MAX_MSG_LEN];
+    snprintf(response_msg, sizeof(response_msg), "%s %s %d %s", RESP_SUCCESS, RESP_SS_CONN_INFO, target_ss->client_port, target_ss->ip_addr);
+    send(sock, response_msg, strlen(response_msg), 0);
+    printf("INFO: Sent SS connection info to client for STREAM '%s': %s:%d\n", filename, target_ss->ip_addr, target_ss->client_port);
+
+    // Update last accessed time and user
+    file->last_accessed_at = time(NULL);
+    strncpy(file->last_accessed_by, user, MAX_USERNAME_LEN - 1);
+    file->last_accessed_by[MAX_USERNAME_LEN - 1] = '\0';
+}
+
+void handle_exec(int sock, const char* buffer, const char* user) {
+    char filename[MAX_PATH_LEN];
+    sscanf(buffer, "%*s %s", filename);
+
+    FileInfo* file = hm_get(file_map, filename);
+    if (!file) {
+        send_response(sock, ERR_FILE_NOT_FOUND, "File not found.");
+        return;
+    }
+    if (get_permission(file, user) < PERM_READ) {
+        send_response(sock, ERR_ACCESS_DENIED, "Access denied. Read permission required to execute.");
+        return;
+    }
+
+    StorageServerInfo* target_ss = hm_get(ss_map, file->ss_key);
+    if (!target_ss) {
+        send_response(sock, ERR_SS_UNAVAILABLE, "Storage server for file is offline.");
+        return;
+    }
+
+    // --- Step 1: Request file content from the Storage Server ---
+    char req_msg[MAX_MSG_LEN];
+    snprintf(req_msg, sizeof(req_msg), "%s %s", REQ_GET_CONTENT, filename);
+    if (send(target_ss->nm_socket_fd, req_msg, strlen(req_msg), 0) < 0) {
+        perror("Send REQ_GET_CONTENT to SS failed");
+        send_response(sock, ERR_INTERNAL_SERVER_ERROR, "Failed to communicate with storage server.");
+        return;
+    }
+
+    char ss_resp[MAX_MSG_LEN * 2];
+    int read_size = recv(target_ss->nm_socket_fd, ss_resp, sizeof(ss_resp) - 1, 0);
+    if (read_size <= 0) {
+        send_response(sock, ERR_INTERNAL_SERVER_ERROR, "No response from storage server for content request.");
+        return;
+    }
+    ss_resp[read_size] = '\0';
+
+    // --- Step 2: Parse the response and execute ---
+    char status[32];
+    sscanf(ss_resp, "%s", status);
+
+    if (strcmp(status, RESP_SUCCESS) != 0) {
+        send_response(sock, ERR_INTERNAL_SERVER_ERROR, "Storage server failed to retrieve file content.");
+        return;
+    }
+
+    // The content is after the "SUCCESS\n" line
+    char* file_content = strchr(ss_resp, '\n');
+    if (!file_content || *(++file_content) == '\0') {
+        send_response(sock, ERR_NONE, "File is empty, nothing to execute.");
+        return;
+    }
+
+    // --- Step 3: Execute the content using popen ---
+    FILE* pipe = popen(file_content, "r");
+    if (!pipe) {
+        perror("popen failed");
+        send_response(sock, ERR_INTERNAL_SERVER_ERROR, "Failed to execute command on server.");
+        return;
+    }
+
+    char exec_output[MAX_MSG_LEN * 4]; // Use a large buffer for the output
+    exec_output[0] = '\0';
+    char line_buffer[1024];
+    while (fgets(line_buffer, sizeof(line_buffer), pipe) != NULL) {
+        strncat(exec_output, line_buffer, sizeof(exec_output) - strlen(exec_output) - 1);
+    }
+    pclose(pipe);
+
+    // --- Step 4: Send the captured output to the client ---
+    send_response(sock, ERR_NONE, exec_output);
+
+    // Update last accessed metadata
+    file->last_accessed_at = time(NULL);
+    strncpy(file->last_accessed_by, user, MAX_USERNAME_LEN - 1);
+    file->last_accessed_by[MAX_USERNAME_LEN - 1] = '\0';
 }

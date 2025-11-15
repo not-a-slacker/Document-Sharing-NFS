@@ -120,6 +120,7 @@ typedef struct {
 // Name Server -> Storage Server Commands
 #define REQ_CREATE "REQ_CREATE" // REQ_CREATE <filename>
 #define REQ_DELETE "REQ_DELETE" // REQ_DELETE <filename>
+#define REQ_GET_CONTENT "REQ_GET_CONTENT" 
 #define REQ_READ_SS_INFO "REQ_READ_SS_INFO" // NM asks SS for its IP/Port to pass to client for READ/WRITE/STREAM
 #define REQ_READ_FILE_CONTENT "REQ_READ_FILE_CONTENT" // NM asks SS for file content (e.g., for EXEC)
 #define REQ_WRITE_FILE_CONTENT "REQ_WRITE_FILE_CONTENT" // NM asks SS to write (or rather, client will directly)

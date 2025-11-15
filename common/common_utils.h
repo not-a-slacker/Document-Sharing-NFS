@@ -29,6 +29,7 @@ void delete_sentence_from_file(FileContent* file_content, int index);
 // NEW function that removes a node from the list without freeing it.
 SentenceNode* unlink_sentence_from_file(FileContent* file_content, int index);
 char* file_content_to_string(FileContent* file_content); // Converts entire file content to a single string
+FileContent* clone_file_content(FileContent* source); // <-- ADD THIS
 int count_words_in_file_content(FileContent* file_content);
 int count_chars_in_file_content(FileContent* file_content);
 

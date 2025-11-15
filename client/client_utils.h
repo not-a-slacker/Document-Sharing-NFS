@@ -17,4 +17,8 @@ void handle_read_from_ss(const char* filename, const char* ss_ip, int ss_port);
 // ss_port: The port of the SS, returned by the Name Server.
 void handle_write_to_ss(const char* filename, const char* user_input, const char* ss_ip, int ss_port);
 
+void handle_undo_on_ss(const char* filename, const char* ss_ip, int ss_port);
+
+void handle_stream_from_ss(const char* filename, const char* ss_ip, int ss_port);
+
 #endif // CLIENT_UTILS_H

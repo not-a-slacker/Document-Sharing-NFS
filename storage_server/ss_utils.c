@@ -9,6 +9,7 @@
 #include <fcntl.h> // For file locking
 #include "ss_utils.h"
 #include "../common/common_utils.h"
+#include <time.h>   // For nanosleep
 
 // --- Global Data Definition ---
 HashMap* file_cache;
@@ -160,6 +161,22 @@ void handle_client_write(int client_sock, const char* filename, int sentence_num
         return;
     }
 
+    // --- START: UNDO FEATURE ---
+    // Before any modification, create a backup for the undo operation.
+    // First, free any existing backup to enforce the one-level undo rule.
+    if (file->undo_backup) {
+        free_file_content(file->undo_backup);
+        file->undo_backup = NULL;
+    }
+    // Now, create a deep copy of the current state.
+    file->undo_backup = clone_file_content(file->content);
+    if (!file->undo_backup) {
+        // Handle potential memory allocation failure during clone
+        send(client_sock, "FAILURE 10 Internal server error: could not create undo backup.\n", 67, 0);
+        return;
+    }
+    // --- END: UNDO FEATURE ---
+
     SentenceNode* target_sentence = get_sentence_at_index(file->content, sentence_num);
 
     // --- CORRECTED LOGIC FOR EMPTY FILES ---
@@ -217,10 +234,35 @@ void handle_client_write(int client_sock, const char* filename, int sentence_num
             continue;
         }
 
-        if (word_index < 0 || word_index > target_sentence->word_count) {
-             send(client_sock, "FAILURE Word index out of range.\n", 33, 0);
-             continue;
+        // if (word_index < 0 || word_index > target_sentence->word_count) {
+        //      send(client_sock, "FAILURE Word index out of range.\n", 33, 0);
+        //      continue;
+        // }
+
+        // --- START: BUG FIX ---
+        // The original check was just: if (word_index < 0 || word_index > target_sentence->word_count)
+        // This was flawed because a standalone "." is parsed as a word, inflating the word_count.
+        // We now calculate an "effective" word count for validation that matches user expectation.
+
+        int effective_word_count = target_sentence->word_count;
+        if (target_sentence->word_count > 0) {
+            // Get the last word in the sentence
+            WordNode* last_word = get_word_at_index(target_sentence, target_sentence->word_count - 1);
+            // Check if the last word is just a standalone delimiter
+            if (last_word && strlen(last_word->word) == 1 && is_sentence_delimiter(last_word->word[0])) {
+                // If so, the user cannot insert words after it. The effective size is smaller.
+                effective_word_count--;
+            }
         }
+
+        // Now, validate against the effective word count.
+        // We still use ">" to allow appending to the end of the "real" words.
+        if (word_index < 0 || word_index > effective_word_count) {
+             send(client_sock, "FAILURE Word index out of range.\n", 33, 0);
+                continue;
+        }
+        // --- END: BUG FIX ---
+
 
         // Tokenize the multi-word input and insert each word
         char* saveptr;
@@ -236,6 +278,45 @@ void handle_client_write(int client_sock, const char* filename, int sentence_num
         printf("[SERVER DEBUG] Sent ACK.\n");
     }
 
+    // // --- RE-PARSE THE MODIFIED SENTENCE ---
+    // char* modified_sentence_str = sentence_to_string(target_sentence);
+    // FileContent* reparsed_content = parse_string_to_file_content(modified_sentence_str);
+    // free(modified_sentence_str);
+
+    // SentenceNode* original_node_to_free = NULL;
+
+    // if (reparsed_content && reparsed_content->head_sentence) {
+    //     int original_sentence_index = -1;
+    //     SentenceNode* current = file->content->head_sentence;
+    //     for (int i = 0; current != NULL; i++) {
+    //         if (current == target_sentence) {
+    //             original_sentence_index = i;
+    //             break;
+    //         }
+    //         current = current->next;
+    //     }
+
+    //     if (original_sentence_index != -1) {
+    //         // First, UNLINK the old sentence node without freeing it.
+    //         original_node_to_free = unlink_sentence_from_file(file->content, original_sentence_index);
+
+    //         // Now, insert the newly parsed sentences back into the file
+    //         int insert_index = original_sentence_index;
+    //         SentenceNode* sentence_to_insert = reparsed_content->head_sentence;
+    //         while (sentence_to_insert) {
+    //             SentenceNode* next = sentence_to_insert->next;
+    //             sentence_to_insert->next = NULL;
+    //             insert_sentence_into_file(file->content, insert_index, sentence_to_insert);
+    //             insert_index++;
+    //             sentence_to_insert = next;
+    //         }
+    //         reparsed_content->head_sentence = NULL; 
+    //     }
+    // }
+    // free_file_content(reparsed_content);
+
+    // // --- END OF RE-PARSE LOGIC ---
+
     // --- RE-PARSE THE MODIFIED SENTENCE ---
     char* modified_sentence_str = sentence_to_string(target_sentence);
     FileContent* reparsed_content = parse_string_to_file_content(modified_sentence_str);
@@ -244,16 +325,14 @@ void handle_client_write(int client_sock, const char* filename, int sentence_num
     SentenceNode* original_node_to_free = NULL;
 
     if (reparsed_content && reparsed_content->head_sentence) {
-        int original_sentence_index = -1;
-        SentenceNode* current = file->content->head_sentence;
-        for (int i = 0; current != NULL; i++) {
-            if (current == target_sentence) {
-                original_sentence_index = i;
-                break;
-            }
-            current = current->next;
-        }
+        // --- START: BUG FIX ---
+        // The original code tried to re-find the index of the sentence by iterating
+        // through the list. This was unnecessary and faulty.
+        // The correct index is the one passed to the function from the start.
+        int original_sentence_index = sentence_num;
+        // --- END: BUG FIX ---
 
+        // Now, we are certain we are unlinking and inserting at the correct location.
         if (original_sentence_index != -1) {
             // First, UNLINK the old sentence node without freeing it.
             original_node_to_free = unlink_sentence_from_file(file->content, original_sentence_index);
@@ -263,14 +342,16 @@ void handle_client_write(int client_sock, const char* filename, int sentence_num
             SentenceNode* sentence_to_insert = reparsed_content->head_sentence;
             while (sentence_to_insert) {
                 SentenceNode* next = sentence_to_insert->next;
-                sentence_to_insert->next = NULL;
+                sentence_to_insert->next = NULL; // Detach from the reparsed list
                 insert_sentence_into_file(file->content, insert_index, sentence_to_insert);
                 insert_index++;
                 sentence_to_insert = next;
             }
-            reparsed_content->head_sentence = NULL; 
+            // Prevent double-free by nulling the head of the temporary reparsed content
+            reparsed_content->head_sentence = NULL;
         }
     }
+    // This will now correctly free the temporary reparsed_content wrapper
     free_file_content(reparsed_content);
 
     // --- END OF RE-PARSE LOGIC ---
@@ -298,4 +379,65 @@ void handle_client_write(int client_sock, const char* filename, int sentence_num
         send(client_sock, "FAILURE Could not save file to disk.\n", 38, 0);
     }
     printf("[SERVER DEBUG] Sent final confirmation.\n");
+}
+
+
+// Add this new function at the end of the file
+void handle_client_undo(int client_sock, const char* filename) {
+    InMemFile* file = (InMemFile*)hm_get(file_cache, filename);
+    if (!file) {
+        send(client_sock, "FAILURE File not found on this server.\n", 38, 0);
+        return;
+    }
+
+    if (!file->undo_backup) {
+        send(client_sock, "FAILURE No previous change to undo for this file.\n", 51, 0);
+        return;
+    }
+
+    // Swap the current content with the backup
+    printf("INFO: Performing UNDO on file '%s'.\n", filename);
+    FileContent* temp = file->content;
+    file->content = file->undo_backup;
+    file->undo_backup = temp; // The reverted content is now the new backup
+
+    // Persist the reverted content to disk
+    char filepath[MAX_PATH_LEN];
+    snprintf(filepath, sizeof(filepath), "%s/%s", STORAGE_DIR, filename);
+
+    if (save_file_to_disk(filepath, file) == 0) {
+        send(client_sock, "SUCCESS Undo successful.\n", 25, 0);
+    } else {
+        send(client_sock, "FAILURE Could not save reverted file to disk.\n", 46, 0);
+    }
+}
+
+void handle_client_stream(int client_sock, const char* filename) {
+    InMemFile* file = (InMemFile*)hm_get(file_cache, filename);
+    if (!file) {
+        // We don't need to send a complex message, just closing the connection is enough
+        // for the client to know something is wrong.
+        return;
+    }
+
+    printf("LOG: Streaming content of '%s' to client socket %d.\n", filename, client_sock);
+
+    SentenceNode* current_sentence = file->content->head_sentence;
+    while (current_sentence) {
+        WordNode* current_word = current_sentence->head_word;
+        while (current_word) {
+            char word_buffer[MAX_WORD_LEN + 2]; // +1 for space, +1 for null terminator
+            snprintf(word_buffer, sizeof(word_buffer), "%s ", current_word->word);
+
+            // Send the word. If send fails, the client has disconnected.
+            if (send(client_sock, word_buffer, strlen(word_buffer), 0) < 0) {
+                printf("WARN: Client on socket %d disconnected during stream.\n", client_sock);
+                return; // Stop streaming
+            }
+            usleep(100000);
+            current_word = current_word->next;
+        }
+        current_sentence = current_sentence->next;
+    }
+    printf("LOG: Finished streaming '%s' to client socket %d.\n", filename, client_sock);
 }

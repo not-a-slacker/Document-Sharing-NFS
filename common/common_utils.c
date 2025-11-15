@@ -364,6 +364,24 @@ char* file_content_to_string(FileContent* file_content) {
     return result;
 }
 
+FileContent* clone_file_content(FileContent* source) {
+    if (!source) {
+        return create_file_content(); // Return empty content if source is null
+    }
+
+    // The most robust way to create a deep copy is to use our existing
+    // serialization and parsing functions.
+    char* content_str = file_content_to_string(source);
+    if (!content_str) {
+        return NULL; // Failed to serialize
+    }
+
+    FileContent* new_content = parse_string_to_file_content(content_str);
+    free(content_str);
+
+    return new_content;
+}
+
 int count_words_in_file_content(FileContent* file_content) {
     if (!file_content) return 0;
     int count = 0;

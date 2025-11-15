@@ -56,6 +56,7 @@ int main() {
     printf("  READ <filename>\n");
     printf("  WRITE <filename> <sentence_number>\n");
     printf("  INFO <filename>\n");
+    printf("  EXEC <filename>\n");
     printf("  LIST\n\n");
 
     while (1) {
@@ -111,6 +112,16 @@ int main() {
                         char filename[MAX_PATH_LEN];
                         sscanf(user_input, "%*s %s", filename);
                         handle_write_to_ss(filename, user_input, ss_ip, ss_port);
+                    }
+                    else if (strcmp(command_type, "UNDO") == 0) {
+                        char filename[MAX_PATH_LEN];
+                        sscanf(user_input, "%*s %s", filename);
+                        handle_undo_on_ss(filename, ss_ip, ss_port);
+                    }
+                    else if (strcmp(command_type, "STREAM") == 0) {
+                        char filename[MAX_PATH_LEN];
+                        sscanf(user_input, "%*s %s", filename);
+                        handle_stream_from_ss(filename, ss_ip, ss_port);
                     }
                     
                 } else {
