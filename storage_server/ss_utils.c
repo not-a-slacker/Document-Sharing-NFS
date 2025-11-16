@@ -208,6 +208,9 @@ void handle_client_write(int client_sock, const char* filename, int sentence_num
 
     // --- ROBUST WRITE LOGIC ---
 
+    // Track if any NEW sentence delimiters were added during this WRITE session
+    int new_delimiters_added = 0;
+    
     // Loop to receive word updates until "ETIRW"
     while (1) {
         printf("[SERVER DEBUG] Waiting for client update...\n");
@@ -234,43 +237,92 @@ void handle_client_write(int client_sock, const char* filename, int sentence_num
             continue;
         }
 
-        // if (word_index < 0 || word_index > target_sentence->word_count) {
-        //      send(client_sock, "FAILURE Word index out of range.\n", 33, 0);
-        //      continue;
-        // }
-
-        // --- START: BUG FIX ---
-        // The original check was just: if (word_index < 0 || word_index > target_sentence->word_count)
-        // This was flawed because a standalone "." is parsed as a word, inflating the word_count.
-        // We now calculate an "effective" word count for validation that matches user expectation.
-
-        int effective_word_count = target_sentence->word_count;
-        if (target_sentence->word_count > 0) {
-            // Get the last word in the sentence
+        // Check if we're inserting at/after a word that has a sentence delimiter
+        // If so, we need to handle it specially
+        char saved_delimiter = '\0';
+        WordNode* delimiter_word = NULL;
+        int insert_before_delimiter = 0;
+        
+        // If inserting at position that equals word_count, check if last word has delimiter
+        if (word_index == target_sentence->word_count && target_sentence->word_count > 0) {
             WordNode* last_word = get_word_at_index(target_sentence, target_sentence->word_count - 1);
-            // Check if the last word is just a standalone delimiter
-            if (last_word && strlen(last_word->word) == 1 && is_sentence_delimiter(last_word->word[0])) {
-                // If so, the user cannot insert words after it. The effective size is smaller.
-                effective_word_count--;
+            if (last_word && strlen(last_word->word) > 0) {
+                char last_char = last_word->word[strlen(last_word->word) - 1];
+                if (is_sentence_delimiter(last_char)) {
+                    // We're trying to insert after a word with delimiter
+                    // Remove the delimiter from the last word, insert new words after it,
+                    // then add delimiter to the last inserted word
+                    saved_delimiter = last_char;
+                    delimiter_word = last_word;
+                    insert_before_delimiter = 1;
+                    // Remove delimiter temporarily
+                    last_word->word[strlen(last_word->word) - 1] = '\0';
+                    // If word is now empty, delete it
+                    if (strlen(last_word->word) == 0) {
+                        delete_word_from_sentence(target_sentence, target_sentence->word_count - 1);
+                        delimiter_word = NULL;
+                        word_index = target_sentence->word_count; // word_index stays the same (now pointing after deletion)
+                    }
+                    // else: word_index stays as word_count, which now correctly points AFTER the delimiter-less word
+                }
             }
         }
 
-        // Now, validate against the effective word count.
-        // We still use ">" to allow appending to the end of the "real" words.
-        if (word_index < 0 || word_index > effective_word_count) {
+        // Basic validation (after adjustment)
+        if (word_index < 0 || word_index > target_sentence->word_count) {
              send(client_sock, "FAILURE Word index out of range.\n", 33, 0);
-                continue;
+             // Restore delimiter if needed
+             if (insert_before_delimiter && delimiter_word) {
+                 size_t len = strlen(delimiter_word->word);
+                 delimiter_word->word[len] = saved_delimiter;
+                 delimiter_word->word[len + 1] = '\0';
+             }
+             continue;
         }
-        // --- END: BUG FIX ---
-
 
         // Tokenize the multi-word input and insert each word
         char* saveptr;
         char* new_word = strtok_r(word_content, " ", &saveptr);
+        WordNode* last_inserted_word = NULL;
+        
         while (new_word != NULL) {
+            // Check if this new word contains a sentence delimiter
+            if (strlen(new_word) > 0) {
+                char last_char = new_word[strlen(new_word) - 1];
+                if (is_sentence_delimiter(last_char)) {
+                    new_delimiters_added = 1;
+                }
+            }
+            
             insert_word_into_sentence(target_sentence, word_index, new_word);
+            last_inserted_word = get_word_at_index(target_sentence, word_index);
             word_index++; // Increment index for the next word in the same input line
             new_word = strtok_r(NULL, " ", &saveptr);
+        }
+        
+        // If we removed a delimiter earlier and didn't add new ones, restore it to the last inserted word
+        if (insert_before_delimiter && saved_delimiter && !new_delimiters_added && last_inserted_word) {
+            size_t len = strlen(last_inserted_word->word);
+            if (len < MAX_WORD_LEN - 1) {
+                last_inserted_word->word[len] = saved_delimiter;
+                last_inserted_word->word[len + 1] = '\0';
+            }
+            // If we had deleted the delimiter word entirely and the delimiter wasn't on the original word,
+            // we've now attached it to the last inserted word
+            if (!delimiter_word) {
+                // All good, delimiter is on last_inserted_word
+            } else {
+                // delimiter_word still exists but without delimiter - that's fine too
+            }
+        } else if (insert_before_delimiter && saved_delimiter && delimiter_word) {
+            // We added new delimiters, so restore the original delimiter to its word
+            size_t len = strlen(delimiter_word->word);
+            delimiter_word->word[len] = saved_delimiter;
+            delimiter_word->word[len + 1] = '\0';
+        } else if (insert_before_delimiter && saved_delimiter && !delimiter_word) {
+            // We deleted the delimiter word and added new delimiters - need to add it back at the end
+            char delim_str[2] = {saved_delimiter, '\0'};
+            add_word_to_sentence(target_sentence, delim_str);
         }
         
         printf("[SERVER DEBUG] Sending ACK...\n");
@@ -317,23 +369,19 @@ void handle_client_write(int client_sock, const char* filename, int sentence_num
 
     // // --- END OF RE-PARSE LOGIC ---
 
-    // --- RE-PARSE THE MODIFIED SENTENCE ---
-    char* modified_sentence_str = sentence_to_string(target_sentence);
-    FileContent* reparsed_content = parse_string_to_file_content(modified_sentence_str);
-    free(modified_sentence_str);
-
+    // --- RE-PARSE THE MODIFIED SENTENCE (ONLY IF NEW DELIMITERS WERE ADDED) ---
+    // Only re-parse if the user inserted new sentence delimiters.
+    // This prevents breaking existing delimiters in the sentence.
     SentenceNode* original_node_to_free = NULL;
+    
+    if (new_delimiters_added) {
+        char* modified_sentence_str = sentence_to_string(target_sentence);
+        FileContent* reparsed_content = parse_string_to_file_content(modified_sentence_str);
+        free(modified_sentence_str);
 
-    if (reparsed_content && reparsed_content->head_sentence) {
-        // --- START: BUG FIX ---
-        // The original code tried to re-find the index of the sentence by iterating
-        // through the list. This was unnecessary and faulty.
-        // The correct index is the one passed to the function from the start.
-        int original_sentence_index = sentence_num;
-        // --- END: BUG FIX ---
+        if (reparsed_content && reparsed_content->head_sentence) {
+            int original_sentence_index = sentence_num;
 
-        // Now, we are certain we are unlinking and inserting at the correct location.
-        if (original_sentence_index != -1) {
             // First, UNLINK the old sentence node without freeing it.
             original_node_to_free = unlink_sentence_from_file(file->content, original_sentence_index);
 
@@ -350,18 +398,17 @@ void handle_client_write(int client_sock, const char* filename, int sentence_num
             // Prevent double-free by nulling the head of the temporary reparsed content
             reparsed_content->head_sentence = NULL;
         }
+        // This will now correctly free the temporary reparsed_content wrapper
+        free_file_content(reparsed_content);
     }
-    // This will now correctly free the temporary reparsed_content wrapper
-    free_file_content(reparsed_content);
-
     // --- END OF RE-PARSE LOGIC ---
 
-    // Unlock the original sentence's mutex (it's safe, memory is not freed yet)
+    // Unlock the sentence mutex
     printf("[SERVER DEBUG] Unlocking sentence %d...\n", sentence_num);
     pthread_mutex_unlock(&target_sentence->lock);
     printf("[SERVER DEBUG] Unlocked sentence %d.\n", sentence_num);
 
-    // NOW it is safe to free the original sentence node's memory
+    // NOW it is safe to free the original sentence node's memory (only if we re-parsed)
     if (original_node_to_free) {
         pthread_mutex_destroy(&original_node_to_free->lock);
         free_word_list(original_node_to_free->head_word);

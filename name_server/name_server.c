@@ -10,6 +10,7 @@
 #include <pthread.h>
 #include <time.h>
 #include <errno.h> // For errno
+#include <ctype.h> // For isspace
 #include "../common/common.h"
 #include "../common/common_utils.h" // NEW: Include common utilities for file content parsing
 #include "ns_utils.h"
@@ -31,6 +32,7 @@ void free_ss_info(void* data) { if(data) free(data); }
 void free_file_info(void* data); // Definition is in ns_utils.c
 AccessPermission get_permission(FileInfo* file, const char* username);
 void send_response(int sock, ErrorCode code, const char* message); // Helper for consistent responses
+void update_file_metadata(FileInfo* file); // Helper to update file metadata from storage server
 
 // Command handlers
 void handle_client_register(int sock, const char* buffer, char* current_user);
@@ -207,7 +209,7 @@ int main() {
 
 void send_response(int sock, ErrorCode code, const char* message) {
     char response[MAX_MSG_LEN];
-    snprintf(response, sizeof(response), "%s %d %s", (code == ERR_NONE ? RESP_SUCCESS : RESP_FAILURE), code, message);
+    snprintf(response, sizeof(response), "%s %d %s\n", (code == ERR_NONE ? RESP_SUCCESS : RESP_FAILURE), code, message);
     send(sock, response, strlen(response), 0);
     printf("LOG: Sent response to client %d: %s\n", sock, response);
 }
@@ -393,17 +395,32 @@ void handle_delete(int sock, const char* buffer, const char* user) {
 }
 
 void handle_view(int sock, const char* buffer, const char* user) {
-    int show_all = (strstr(buffer, "-a") != NULL);
-    int show_details = (strstr(buffer, "-l") != NULL);
+    // Check for flags - handle both separate (-a -l) and combined (-al, -la) formats
+    int show_all = (strstr(buffer, "-a") != NULL || strstr(buffer, "a") != NULL);
+    int show_details = (strstr(buffer, "-l") != NULL || strstr(buffer, "l") != NULL);
     
-    char response[MAX_MSG_LEN] = "";
+    // More robust flag checking: look for 'a' and 'l' characters after a dash
+    const char* flag_pos = strchr(buffer, '-');
+    if (flag_pos) {
+        flag_pos++; // Move past the dash
+        while (*flag_pos && !isspace(*flag_pos)) {
+            if (*flag_pos == 'a') show_all = 1;
+            if (*flag_pos == 'l') show_details = 1;
+            flag_pos++;
+        }
+    }
+    
+    char response[MAX_MSG_LEN * 2] = "";  // Increased buffer size
     char temp_line[MAX_MSG_LEN]; // Temporary buffer for each line
 
     if (show_details) {
-        snprintf(temp_line, sizeof(temp_line), "%-20s | %-6s | %-6s | %-20s | %-15s\n",
+        // Table header with proper formatting
+        snprintf(temp_line, sizeof(temp_line), "---------------------------------------------------------\n");
+        strcat(response, temp_line);
+        snprintf(temp_line, sizeof(temp_line), "|  %-16s | %-5s | %-5s | %-16s | %-5s |\n",
                  "Filename", "Words", "Chars", "Last Access Time", "Owner");
         strcat(response, temp_line);
-        snprintf(temp_line, sizeof(temp_line), "---------------------+--------+--------+----------------------+----------------\n");
+        snprintf(temp_line, sizeof(temp_line), "|------------|-------|-------|------------------|-------|\n");
         strcat(response, temp_line);
     }
 
@@ -413,13 +430,18 @@ void handle_view(int sock, const char* buffer, const char* user) {
         while(current) {
             FileInfo* file = (FileInfo*)current->value;
             if (show_all || get_permission(file, user) >= PERM_READ) {
+                // Update metadata if showing details
+                if (show_details) {
+                    update_file_metadata(file);
+                }
+                
                 if (show_details) {
                     char last_access_time_str[20];
                     strftime(last_access_time_str, sizeof(last_access_time_str), "%Y-%m-%d %H:%M", localtime(&file->last_accessed_at));
-                    snprintf(temp_line, sizeof(temp_line), "%-20s | %-6d | %-6ld | %-20s | %-15s\n",
+                    snprintf(temp_line, sizeof(temp_line), "| %-16s | %-5d | %-5ld | %-16s | %-5s |\n",
                              file->filename, file->word_count, file->size, last_access_time_str, file->owner);
                 } else {
-                    snprintf(temp_line, sizeof(temp_line), "%s\n", file->filename);
+                    snprintf(temp_line, sizeof(temp_line), "--> %s\n", file->filename);
                 }
                 strcat(response, temp_line);
             }
@@ -428,7 +450,12 @@ void handle_view(int sock, const char* buffer, const char* user) {
     }
     pthread_mutex_unlock(&file_map->lock);
 
-    if (strlen(response) == 0) { // No files found or accessible
+    if (show_details) {
+        snprintf(temp_line, sizeof(temp_line), "---------------------------------------------------------\n");
+        strcat(response, temp_line);
+    }
+
+    if (strlen(response) == 0 || (show_details && strlen(response) < 200)) { // No files found or accessible
         send_response(sock, ERR_NONE, "No files found or accessible.");
     } else {
         send_response(sock, ERR_NONE, response);
@@ -449,6 +476,9 @@ void handle_info(int sock, const char* buffer, const char* user) {
         return;
     }
 
+    // Update file metadata before displaying
+    update_file_metadata(file);
+
     char response[MAX_MSG_LEN];
     char created_time[20], modified_time[20], last_accessed_time[20];
     strftime(created_time, sizeof(created_time), "%Y-%m-%d %H:%M:%S", localtime(&file->created_at));
@@ -456,21 +486,27 @@ void handle_info(int sock, const char* buffer, const char* user) {
     strftime(last_accessed_time, sizeof(last_accessed_time), "%Y-%m-%d %H:%M:%S", localtime(&file->last_accessed_at));
     
     snprintf(response, sizeof(response),
-        "File: %s\nOwner: %s\nSize: %ld bytes\nWords: %d\nSentences: %d\nCreated: %s\nModified: %s\nLast Accessed: %s by %s\n",
-        file->filename, file->owner, file->size, file->word_count, file->sentence_count,
-        created_time, modified_time, last_accessed_time, file->last_accessed_by);
+        "\n--> File: %s\n--> Owner: %s\n--> Created: %s\n--> Last Modified: %s\n--> Size: %ld bytes\n--> Access: ",
+        file->filename, file->owner, created_time, modified_time, file->size);
 
-    char access_list_str[1024] = "Access: ";
-    char owner_perm[MAX_USERNAME_LEN + 6];
+    // Build access list
+    char owner_perm[MAX_USERNAME_LEN + 10];
     snprintf(owner_perm, sizeof(owner_perm), "%s (RW)", file->owner);
-    strcat(access_list_str, owner_perm);
+    strcat(response, owner_perm);
+    
     for (int i = 0; i < file->acl_count; i++) {
-        char perm_str[MAX_USERNAME_LEN + 6];
-        snprintf(perm_str, sizeof(perm_str), ", %s (%s)", file->acl[i].username, file->acl[i].permission == PERM_WRITE ? "RW" : "R");
-        strcat(access_list_str, perm_str);
+        char perm_str[MAX_USERNAME_LEN + 10];
+        snprintf(perm_str, sizeof(perm_str), ", %s (%s)", file->acl[i].username, 
+                 file->acl[i].permission == PERM_WRITE ? "RW" : "R");
+        strcat(response, perm_str);
     }
     
-    strcat(response, access_list_str);
+    // Add last accessed information
+    char last_accessed_line[MAX_MSG_LEN];
+    snprintf(last_accessed_line, sizeof(last_accessed_line), "\n--> Last Accessed: %s by %s", 
+             last_accessed_time, file->last_accessed_by);
+    strcat(response, last_accessed_line);
+    
     send_response(sock, ERR_NONE, response);
 
     // Update last accessed time and user
@@ -574,6 +610,10 @@ void handle_read(int sock, const char* buffer, const char* user) {
         return;
     }
 
+    // Update file metadata
+    update_file_metadata(file);
+    file->modified_at = time(NULL);
+
     // NM sends the SS connection info to the client
     char response_msg[MAX_MSG_LEN];
     snprintf(response_msg, sizeof(response_msg), "%s %s %d %s", RESP_SUCCESS, RESP_SS_CONN_INFO, target_ss->client_port, target_ss->ip_addr);
@@ -644,6 +684,45 @@ void handle_list_users(int sock) {
 
 
 // --- Utility Functions ---
+
+// Helper function to update file metadata from storage server
+void update_file_metadata(FileInfo* file) {
+    if (!file) return;
+    
+    StorageServerInfo* target_ss = hm_get(ss_map, file->ss_key);
+    if (!target_ss) return;
+    
+    char req_msg[MAX_MSG_LEN];
+    snprintf(req_msg, sizeof(req_msg), "%s %s", REQ_GET_CONTENT, file->filename);
+    if (send(target_ss->nm_socket_fd, req_msg, strlen(req_msg), 0) > 0) {
+        char ss_resp[MAX_MSG_LEN * 2];
+        int read_size = recv(target_ss->nm_socket_fd, ss_resp, sizeof(ss_resp) - 1, 0);
+        if (read_size > 0) {
+            ss_resp[read_size] = '\0';
+            if (strncmp(ss_resp, "SUCCESS", 7) == 0) {
+                char* content = ss_resp + 8; // Skip "SUCCESS\n"
+                file->size = strlen(content);
+                
+                // Count words and sentences
+                int words = 0, sentences = 0;
+                int in_word = 0;
+                for (char* p = content; *p; p++) {
+                    if (*p == ' ' || *p == '\t' || *p == '\n') {
+                        in_word = 0;
+                    } else {
+                        if (!in_word) words++;
+                        in_word = 1;
+                    }
+                    if (*p == '.' || *p == '!' || *p == '?') {
+                        sentences++;
+                    }
+                }
+                file->word_count = words;
+                file->sentence_count = sentences;
+            }
+        }
+    }
+}
 
 AccessPermission get_permission(FileInfo* file, const char* username) {
     if (strcmp(file->owner, username) == 0) {
