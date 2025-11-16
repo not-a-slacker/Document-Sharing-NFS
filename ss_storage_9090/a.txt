@@ -1,1 +1,0 @@
-ls .  ls echo "is this it"

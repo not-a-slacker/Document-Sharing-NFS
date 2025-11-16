@@ -26,6 +26,114 @@ int ss_count = 0;
 int next_ss_idx = 0;
 pthread_mutex_t ss_list_lock = PTHREAD_MUTEX_INITIALIZER;
 
+// --- Search Result Cache (LRU) ---
+#define CACHE_SIZE 50
+typedef struct CacheEntry {
+    char key[MAX_PATH_LEN];           // Filename being searched
+    FileInfo* cached_file;            // Pointer to FileInfo (not owned by cache)
+    time_t last_access;               // Timestamp for LRU eviction
+    int valid;                        // 1 if entry is valid, 0 if empty
+} CacheEntry;
+
+CacheEntry search_cache[CACHE_SIZE];
+pthread_mutex_t cache_lock = PTHREAD_MUTEX_INITIALIZER;
+
+// Initialize cache
+void init_cache() {
+    pthread_mutex_lock(&cache_lock);
+    for (int i = 0; i < CACHE_SIZE; i++) {
+        search_cache[i].valid = 0;
+        search_cache[i].cached_file = NULL;
+        search_cache[i].last_access = 0;
+    }
+    pthread_mutex_unlock(&cache_lock);
+}
+
+// Get from cache (returns NULL if not found or invalid)
+FileInfo* cache_get(const char* filename) {
+    pthread_mutex_lock(&cache_lock);
+    
+    for (int i = 0; i < CACHE_SIZE; i++) {
+        if (search_cache[i].valid && strcmp(search_cache[i].key, filename) == 0) {
+            // Cache hit! Update access time
+            search_cache[i].last_access = time(NULL);
+            FileInfo* result = search_cache[i].cached_file;
+            pthread_mutex_unlock(&cache_lock);
+            printf("CACHE HIT: '%s'\n", filename);
+            return result;
+        }
+    }
+    
+    pthread_mutex_unlock(&cache_lock);
+    printf("CACHE MISS: '%s'\n", filename);
+    return NULL;
+}
+
+// Put into cache (uses LRU eviction)
+void cache_put(const char* filename, FileInfo* file) {
+    pthread_mutex_lock(&cache_lock);
+    
+    // Check if already in cache
+    for (int i = 0; i < CACHE_SIZE; i++) {
+        if (search_cache[i].valid && strcmp(search_cache[i].key, filename) == 0) {
+            // Update existing entry
+            search_cache[i].cached_file = file;
+            search_cache[i].last_access = time(NULL);
+            pthread_mutex_unlock(&cache_lock);
+            return;
+        }
+    }
+    
+    // Find empty slot or LRU slot
+    int lru_idx = 0;
+    time_t oldest_time = time(NULL);
+    int found_empty = 0;
+    
+    for (int i = 0; i < CACHE_SIZE; i++) {
+        if (!search_cache[i].valid) {
+            lru_idx = i;
+            found_empty = 1;
+            break;
+        }
+        if (search_cache[i].last_access < oldest_time) {
+            oldest_time = search_cache[i].last_access;
+            lru_idx = i;
+        }
+    }
+    
+    // Insert into cache
+    strncpy(search_cache[lru_idx].key, filename, MAX_PATH_LEN - 1);
+    search_cache[lru_idx].key[MAX_PATH_LEN - 1] = '\0';
+    search_cache[lru_idx].cached_file = file;
+    search_cache[lru_idx].last_access = time(NULL);
+    search_cache[lru_idx].valid = 1;
+    
+    if (found_empty) {
+        printf("CACHE INSERT: '%s' (empty slot)\n", filename);
+    } else {
+        printf("CACHE INSERT: '%s' (LRU eviction)\n", filename);
+    }
+    
+    pthread_mutex_unlock(&cache_lock);
+}
+
+// Invalidate cache entry (called when file is deleted or modified)
+void cache_invalidate(const char* filename) {
+    pthread_mutex_lock(&cache_lock);
+    
+    for (int i = 0; i < CACHE_SIZE; i++) {
+        if (search_cache[i].valid && strcmp(search_cache[i].key, filename) == 0) {
+            search_cache[i].valid = 0;
+            search_cache[i].cached_file = NULL;
+            printf("CACHE INVALIDATE: '%s'\n", filename);
+            pthread_mutex_unlock(&cache_lock);
+            return;
+        }
+    }
+    
+    pthread_mutex_unlock(&cache_lock);
+}
+
 // --- Helper Function Prototypes ---
 void free_client_info(void* data) { if(data) free(data); }
 void free_ss_info(void* data) { if(data) free(data); }
@@ -33,6 +141,7 @@ void free_file_info(void* data); // Definition is in ns_utils.c
 AccessPermission get_permission(FileInfo* file, const char* username);
 void send_response(int sock, ErrorCode code, const char* message); // Helper for consistent responses
 void update_file_metadata(FileInfo* file); // Helper to update file metadata from storage server
+FileInfo* get_file_with_cache(const char* filename); // Helper to get file with caching
 
 // Command handlers
 void handle_client_register(int sock, const char* buffer, char* current_user);
@@ -146,6 +255,7 @@ int main() {
     client_map = hm_create();
     ss_map = hm_create();
     file_map = hm_create();
+    init_cache();  // Initialize search result cache
     
     int server_sock;
     struct sockaddr_in server_addr;
@@ -347,7 +457,7 @@ void handle_delete(int sock, const char* buffer, const char* user) {
     char filename[MAX_PATH_LEN];
     sscanf(buffer, "%*s %s", filename);
 
-    FileInfo* file = hm_get(file_map, filename);
+    FileInfo* file = get_file_with_cache(filename);
     if (!file) {
         send_response(sock, ERR_FILE_NOT_FOUND, "File not found.");
         return;
@@ -380,6 +490,7 @@ void handle_delete(int sock, const char* buffer, const char* user) {
         sscanf(ss_resp, "%s", ss_resp_cmd);
 
         if (strcmp(ss_resp_cmd, RESP_SUCCESS) == 0) {
+            cache_invalidate(filename);  // Invalidate cache entry
             hm_remove(file_map, filename);
             free_file_info(file); // Free the FileInfo struct
             send_response(sock, ERR_NONE, "File deleted successfully!");
@@ -466,7 +577,7 @@ void handle_info(int sock, const char* buffer, const char* user) {
     char filename[MAX_PATH_LEN];
     sscanf(buffer, "%*s %s", filename);
 
-    FileInfo* file = hm_get(file_map, filename);
+    FileInfo* file = get_file_with_cache(filename);
     if (!file) {
         send_response(sock, ERR_FILE_NOT_FOUND, "File not found.");
         return;
@@ -533,7 +644,7 @@ void handle_access(int sock, const char* buffer, const char* user) {
         }
     }
 
-    FileInfo* file = hm_get(file_map, filename);
+    FileInfo* file = get_file_with_cache(filename);
     if (!file) {
         send_response(sock, ERR_FILE_NOT_FOUND, "File not found.");
         return;
@@ -594,7 +705,7 @@ void handle_read(int sock, const char* buffer, const char* user) {
     char filename[MAX_PATH_LEN];
     sscanf(buffer, "%*s %s", filename);
 
-    FileInfo* file = hm_get(file_map, filename);
+    FileInfo* file = get_file_with_cache(filename);
     if (!file) {
         send_response(sock, ERR_FILE_NOT_FOUND, "File not found.");
         return;
@@ -633,7 +744,7 @@ void handle_write(int sock, const char* buffer, const char* user) {
     // So, NM just needs to validate permissions and provide SS info.
     sscanf(buffer, "%*s %s", filename);
 
-    FileInfo* file = hm_get(file_map, filename);
+    FileInfo* file = get_file_with_cache(filename);
     if (!file) {
         send_response(sock, ERR_FILE_NOT_FOUND, "File not found.");
         return;
@@ -684,6 +795,22 @@ void handle_list_users(int sock) {
 
 
 // --- Utility Functions ---
+
+// Helper function to get file with caching
+FileInfo* get_file_with_cache(const char* filename) {
+    // Try cache first
+    FileInfo* cached = cache_get(filename);
+    if (cached) {
+        return cached;  // Cache hit
+    }
+    
+    // Cache miss - get from hashmap
+    FileInfo* file = hm_get(file_map, filename);
+    if (file) {
+        cache_put(filename, file);  // Add to cache for future lookups
+    }
+    return file;
+}
 
 // Helper function to update file metadata from storage server
 void update_file_metadata(FileInfo* file) {
@@ -740,7 +867,7 @@ void handle_undo(int sock, const char* buffer, const char* user) {
     char filename[MAX_PATH_LEN];
     sscanf(buffer, "%*s %s", filename);
 
-    FileInfo* file = hm_get(file_map, filename);
+    FileInfo* file = get_file_with_cache(filename);
     if (!file) {
         send_response(sock, ERR_FILE_NOT_FOUND, "File not found.");
         return;
@@ -773,7 +900,7 @@ void handle_stream(int sock, const char* buffer, const char* user) {
     char filename[MAX_PATH_LEN];
     sscanf(buffer, "%*s %s", filename);
 
-    FileInfo* file = hm_get(file_map, filename);
+    FileInfo* file = get_file_with_cache(filename);
     if (!file) {
         send_response(sock, ERR_FILE_NOT_FOUND, "File not found.");
         return;
@@ -805,7 +932,7 @@ void handle_exec(int sock, const char* buffer, const char* user) {
     char filename[MAX_PATH_LEN];
     sscanf(buffer, "%*s %s", filename);
 
-    FileInfo* file = hm_get(file_map, filename);
+    FileInfo* file = get_file_with_cache(filename);
     if (!file) {
         send_response(sock, ERR_FILE_NOT_FOUND, "File not found.");
         return;

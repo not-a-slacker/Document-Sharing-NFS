@@ -34,6 +34,9 @@ void free_in_mem_file(void* data);
 void handle_client_read(int client_sock, const char* filename);
 void handle_client_write(int client_sock, const char* filename, int sentence_num, int nm_sock);
 void handle_client_undo(int client_sock, const char* filename);
-void handle_client_stream(int client_sock, const char* filename); // <-- ADD THIS
+void handle_client_stream(int client_sock, const char* filename);
+
+// --- Utility Functions ---
+int is_file_locked(const char* filename); // Check if any sentence is locked
 
 #endif // SS_UTILS_H

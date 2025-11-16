@@ -1,1 +1,0 @@
-this is sentence0. sentence1 . should give word out of index error as sentence 1 has only 1 word  . . this is sentence4 as each period(.) leads to a new sentence

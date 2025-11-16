@@ -177,10 +177,9 @@ void handle_client_write(int client_sock, const char* filename, int sentence_num
     }
     // --- END: UNDO FEATURE ---
 
-    SentenceNode* target_sentence = get_sentence_at_index(file->content, sentence_num);
-
     // --- CORRECTED LOGIC FOR EMPTY FILES ---
-    if (!target_sentence && sentence_num == 0 && file->content->sentence_count == 0) {
+    // Check if we need to create the first sentence
+    if (sentence_num == 0 && file->content->sentence_count == 0) {
         printf("LOG: Creating first sentence for empty file '%s'.\n", filename);
         SentenceNode* new_sentence = create_sentence_node();
         if (!new_sentence) {
@@ -188,19 +187,57 @@ void handle_client_write(int client_sock, const char* filename, int sentence_num
             return;
         }
         add_sentence_to_file(file->content, new_sentence);
-        target_sentence = new_sentence;
-    } 
-    else if (!target_sentence) {
+    }
+    // --- END OF CORRECTED LOGIC ---
+
+    // Validate sentence index AFTER potentially creating first sentence
+    SentenceNode* target_sentence = get_sentence_at_index(file->content, sentence_num);
+    if (!target_sentence) {
         char err_msg[100];
         snprintf(err_msg, sizeof(err_msg), "FAILURE %d Sentence index out of range.\n", ERR_SENTENCE_INDEX_OUT_OF_RANGE);
         send(client_sock, err_msg, strlen(err_msg), 0);
         return;
     }
-    // --- END OF CORRECTED LOGIC ---
 
-    // Lock the sentence
-    printf("[SERVER DEBUG] Locking sentence %d...\n", sentence_num);
-    pthread_mutex_lock(&target_sentence->lock);
+    // Try to lock the sentence (non-blocking)
+    printf("[SERVER DEBUG] Attempting to lock sentence %d...\n", sentence_num);
+    int lock_result = pthread_mutex_trylock(&target_sentence->lock);
+    
+    if (lock_result != 0) {
+        // Lock is already held by another client
+        printf("[SERVER DEBUG] Sentence %d is already locked by another user.\n", sentence_num);
+        char err_msg[MAX_MSG_LEN];
+        snprintf(err_msg, sizeof(err_msg), "FAILURE %d Sentence is currently locked for editing by another user.\n", ERR_SENTENCE_LOCKED);
+        send(client_sock, err_msg, strlen(err_msg), 0);
+        return;
+    }
+    
+    printf("[SERVER DEBUG] Successfully locked sentence %d.\n", sentence_num);
+    
+    // --- COPY-ON-WRITE STRATEGY ---
+    // Create a working copy ONLY if the file has content to protect
+    // For empty sentences, we work directly on the original
+    FileContent* working_copy = NULL;
+    SentenceNode* working_sentence = target_sentence; // Default to original
+    
+    // Only create working copy if the sentence has content (words)
+    if (target_sentence->word_count > 0) {
+        working_copy = clone_file_content(file->content);
+        if (!working_copy) {
+            pthread_mutex_unlock(&target_sentence->lock);
+            send(client_sock, "FAILURE 10 Internal server error: could not create working copy.\n", 67, 0);
+            return;
+        }
+        
+        // Get the target sentence from the working copy
+        working_sentence = get_sentence_at_index(working_copy, sentence_num);
+        if (!working_sentence) {
+            pthread_mutex_unlock(&target_sentence->lock);
+            free_file_content(working_copy);
+            send(client_sock, "FAILURE 10 Internal server error: could not find sentence in working copy.\n", 77, 0);
+            return;
+        }
+    }
     
     printf("[SERVER DEBUG] Sending lock confirmation...\n");
     send(client_sock, "SUCCESS Sentence locked. Ready for word updates.\n", 50, 0);
@@ -210,6 +247,7 @@ void handle_client_write(int client_sock, const char* filename, int sentence_num
 
     // Track if any NEW sentence delimiters were added during this WRITE session
     int new_delimiters_added = 0;
+    int write_aborted = 0;
     
     // Loop to receive word updates until "ETIRW"
     while (1) {
@@ -219,8 +257,8 @@ void handle_client_write(int client_sock, const char* filename, int sentence_num
 
         if (read_size <= 0) {
             printf("[SERVER DEBUG] Client disconnected or recv error. Unlocking sentence.\n");
-            pthread_mutex_unlock(&target_sentence->lock); // IMPORTANT: Unlock before exiting
-            return;
+            write_aborted = 1;
+            break;
         }
         
         buffer[read_size] = '\0';
@@ -244,8 +282,8 @@ void handle_client_write(int client_sock, const char* filename, int sentence_num
         int insert_before_delimiter = 0;
         
         // If inserting at position that equals word_count, check if last word has delimiter
-        if (word_index == target_sentence->word_count && target_sentence->word_count > 0) {
-            WordNode* last_word = get_word_at_index(target_sentence, target_sentence->word_count - 1);
+        if (word_index == working_sentence->word_count && working_sentence->word_count > 0) {
+            WordNode* last_word = get_word_at_index(working_sentence, working_sentence->word_count - 1);
             if (last_word && strlen(last_word->word) > 0) {
                 char last_char = last_word->word[strlen(last_word->word) - 1];
                 if (is_sentence_delimiter(last_char)) {
@@ -259,9 +297,9 @@ void handle_client_write(int client_sock, const char* filename, int sentence_num
                     last_word->word[strlen(last_word->word) - 1] = '\0';
                     // If word is now empty, delete it
                     if (strlen(last_word->word) == 0) {
-                        delete_word_from_sentence(target_sentence, target_sentence->word_count - 1);
+                        delete_word_from_sentence(working_sentence, working_sentence->word_count - 1);
                         delimiter_word = NULL;
-                        word_index = target_sentence->word_count; // word_index stays the same (now pointing after deletion)
+                        word_index = working_sentence->word_count; // word_index stays the same (now pointing after deletion)
                     }
                     // else: word_index stays as word_count, which now correctly points AFTER the delimiter-less word
                 }
@@ -269,7 +307,7 @@ void handle_client_write(int client_sock, const char* filename, int sentence_num
         }
 
         // Basic validation (after adjustment)
-        if (word_index < 0 || word_index > target_sentence->word_count) {
+        if (word_index < 0 || word_index > working_sentence->word_count) {
              send(client_sock, "FAILURE Word index out of range.\n", 33, 0);
              // Restore delimiter if needed
              if (insert_before_delimiter && delimiter_word) {
@@ -294,8 +332,8 @@ void handle_client_write(int client_sock, const char* filename, int sentence_num
                 }
             }
             
-            insert_word_into_sentence(target_sentence, word_index, new_word);
-            last_inserted_word = get_word_at_index(target_sentence, word_index);
+            insert_word_into_sentence(working_sentence, word_index, new_word);
+            last_inserted_word = get_word_at_index(working_sentence, word_index);
             word_index++; // Increment index for the next word in the same input line
             new_word = strtok_r(NULL, " ", &saveptr);
         }
@@ -322,7 +360,7 @@ void handle_client_write(int client_sock, const char* filename, int sentence_num
         } else if (insert_before_delimiter && saved_delimiter && !delimiter_word) {
             // We deleted the delimiter word and added new delimiters - need to add it back at the end
             char delim_str[2] = {saved_delimiter, '\0'};
-            add_word_to_sentence(target_sentence, delim_str);
+            add_word_to_sentence(working_sentence, delim_str);
         }
         
         printf("[SERVER DEBUG] Sending ACK...\n");
@@ -330,89 +368,77 @@ void handle_client_write(int client_sock, const char* filename, int sentence_num
         printf("[SERVER DEBUG] Sent ACK.\n");
     }
 
-    // // --- RE-PARSE THE MODIFIED SENTENCE ---
-    // char* modified_sentence_str = sentence_to_string(target_sentence);
-    // FileContent* reparsed_content = parse_string_to_file_content(modified_sentence_str);
-    // free(modified_sentence_str);
-
-    // SentenceNode* original_node_to_free = NULL;
-
-    // if (reparsed_content && reparsed_content->head_sentence) {
-    //     int original_sentence_index = -1;
-    //     SentenceNode* current = file->content->head_sentence;
-    //     for (int i = 0; current != NULL; i++) {
-    //         if (current == target_sentence) {
-    //             original_sentence_index = i;
-    //             break;
-    //         }
-    //         current = current->next;
-    //     }
-
-    //     if (original_sentence_index != -1) {
-    //         // First, UNLINK the old sentence node without freeing it.
-    //         original_node_to_free = unlink_sentence_from_file(file->content, original_sentence_index);
-
-    //         // Now, insert the newly parsed sentences back into the file
-    //         int insert_index = original_sentence_index;
-    //         SentenceNode* sentence_to_insert = reparsed_content->head_sentence;
-    //         while (sentence_to_insert) {
-    //             SentenceNode* next = sentence_to_insert->next;
-    //             sentence_to_insert->next = NULL;
-    //             insert_sentence_into_file(file->content, insert_index, sentence_to_insert);
-    //             insert_index++;
-    //             sentence_to_insert = next;
-    //         }
-    //         reparsed_content->head_sentence = NULL; 
-    //     }
-    // }
-    // free_file_content(reparsed_content);
-
-    // // --- END OF RE-PARSE LOGIC ---
+    // If write was aborted (client disconnected), discard changes
+    if (write_aborted) {
+        printf("[SERVER DEBUG] Write aborted, discarding changes.\n");
+        if (working_copy) {
+            free_file_content(working_copy);
+        }
+        pthread_mutex_unlock(&target_sentence->lock);
+        return;
+    }
 
     // --- RE-PARSE THE MODIFIED SENTENCE (ONLY IF NEW DELIMITERS WERE ADDED) ---
     // Only re-parse if the user inserted new sentence delimiters.
     // This prevents breaking existing delimiters in the sentence.
-    SentenceNode* original_node_to_free = NULL;
     
     if (new_delimiters_added) {
-        char* modified_sentence_str = sentence_to_string(target_sentence);
+        // Determine which content to work with
+        FileContent* target_content = working_copy ? working_copy : file->content;
+        SentenceNode* sentence_to_reparse = working_copy ? working_sentence : target_sentence;
+        
+        char* modified_sentence_str = sentence_to_string(sentence_to_reparse);
         FileContent* reparsed_content = parse_string_to_file_content(modified_sentence_str);
         free(modified_sentence_str);
 
         if (reparsed_content && reparsed_content->head_sentence) {
-            int original_sentence_index = sentence_num;
+            // Unlink the sentence from target content
+            SentenceNode* old_sentence = unlink_sentence_from_file(target_content, sentence_num);
 
-            // First, UNLINK the old sentence node without freeing it.
-            original_node_to_free = unlink_sentence_from_file(file->content, original_sentence_index);
-
-            // Now, insert the newly parsed sentences back into the file
-            int insert_index = original_sentence_index;
+            // Now, insert the newly parsed sentences back into the target content
+            int insert_index = sentence_num;
             SentenceNode* sentence_to_insert = reparsed_content->head_sentence;
             while (sentence_to_insert) {
                 SentenceNode* next = sentence_to_insert->next;
                 sentence_to_insert->next = NULL; // Detach from the reparsed list
-                insert_sentence_into_file(file->content, insert_index, sentence_to_insert);
+                insert_sentence_into_file(target_content, insert_index, sentence_to_insert);
                 insert_index++;
                 sentence_to_insert = next;
             }
             // Prevent double-free by nulling the head of the temporary reparsed content
             reparsed_content->head_sentence = NULL;
+            
+            // Free the old sentence
+            if (old_sentence) {
+                pthread_mutex_destroy(&old_sentence->lock);
+                free_word_list(old_sentence->head_word);
+                free(old_sentence);
+            }
         }
         // This will now correctly free the temporary reparsed_content wrapper
         free_file_content(reparsed_content);
     }
     // --- END OF RE-PARSE LOGIC ---
 
-    // Unlock the sentence mutex
-    printf("[SERVER DEBUG] Unlocking sentence %d...\n", sentence_num);
-    pthread_mutex_unlock(&target_sentence->lock);
-    printf("[SERVER DEBUG] Unlocked sentence %d.\n", sentence_num);
-
-    // NOW it is safe to free the original sentence node's memory (only if we re-parsed)
-    if (original_node_to_free) {
-        pthread_mutex_destroy(&original_node_to_free->lock);
-        free_word_list(original_node_to_free->head_word);
-        free(original_node_to_free);
+    // --- ATOMIC SWAP: Replace original with working copy (if we created one) ---
+    if (working_copy) {
+        // This is the critical section - we swap the file content atomically
+        FileContent* old_content = file->content;
+        file->content = working_copy;
+        
+        // Unlock the sentence in the OLD content (the one we're about to free)
+        printf("[SERVER DEBUG] Unlocking sentence %d in old content...\n", sentence_num);
+        pthread_mutex_unlock(&target_sentence->lock);
+        printf("[SERVER DEBUG] Unlocked sentence %d.\n", sentence_num);
+        
+        // Free the old content
+        free_file_content(old_content);
+    } else {
+        // No working copy - we modified the original directly
+        // Just unlock the sentence
+        printf("[SERVER DEBUG] Unlocking sentence %d...\n", sentence_num);
+        pthread_mutex_unlock(&target_sentence->lock);
+        printf("[SERVER DEBUG] Unlocked sentence %d.\n", sentence_num);
     }
 
     // Persist changes to disk
@@ -421,7 +447,7 @@ void handle_client_write(int client_sock, const char* filename, int sentence_num
     
     printf("[SERVER DEBUG] Sending final confirmation...\n");
     if (save_file_to_disk(filepath, file) == 0) {
-        send(client_sock, "SUCCESS Write complete and saved.\n", 33, 0);
+        send(client_sock, "SUCCESS Write complete and saved.\n", 34, 0);
     } else {
         send(client_sock, "FAILURE Could not save file to disk.\n", 38, 0);
     }
@@ -487,4 +513,30 @@ void handle_client_stream(int client_sock, const char* filename) {
         current_sentence = current_sentence->next;
     }
     printf("LOG: Finished streaming '%s' to client socket %d.\n", filename, client_sock);
+}
+
+// Check if any sentence in the file is currently locked
+int is_file_locked(const char* filename) {
+    InMemFile* file = (InMemFile*)hm_get(file_cache, filename);
+    if (!file) {
+        return 0; // File not found, consider it not locked
+    }
+
+    SentenceNode* current_sentence = file->content->head_sentence;
+    while (current_sentence) {
+        // Try to lock the sentence (non-blocking)
+        int lock_result = pthread_mutex_trylock(&current_sentence->lock);
+        
+        if (lock_result != 0) {
+            // This sentence is locked
+            return 1;
+        } else {
+            // We successfully locked it, so unlock immediately
+            pthread_mutex_unlock(&current_sentence->lock);
+        }
+        
+        current_sentence = current_sentence->next;
+    }
+    
+    return 0; // No sentences are locked
 }

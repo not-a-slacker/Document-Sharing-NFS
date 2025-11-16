@@ -142,7 +142,14 @@ void *listen_for_nm_commands(void *arg)
         }
         else if (strcmp(command, REQ_DELETE) == 0)
         {
-            if (remove(filepath) == 0)
+            // Check if any sentence in the file is currently locked
+            if (is_file_locked(filename)) {
+                char error_msg[MAX_MSG_LEN];
+                snprintf(error_msg, sizeof(error_msg), "FAILURE File is currently being edited. Cannot delete.");
+                send(nm_sock, error_msg, strlen(error_msg), 0);
+                printf("CMD: FAILED to delete file '%s' - file is locked\n", filename);
+            }
+            else if (remove(filepath) == 0)
             {
                 // Remove from in-memory cache
                 void *val = hm_get(file_cache, filename);

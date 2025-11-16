@@ -265,7 +265,103 @@ Expected: "hi my name is namo op."
 Wrong:    "hi my name is namo. op"  (space after delimiter)
 ```
 
-**Solution**: Smart delimiter handling
+**Solution**: Smart delimiter handling + Copy-on-Write Strategy
+
+#### Part A: Concurrent Read-Write Resolution
+
+**Assignment Requirement**: 
+> "For resolving concurrent read-write issues, you may write to a temporary swap file initially, and move the contents to the final file once all updates are complete."
+
+**Our Approach: Copy-on-Write (COW)**
+
+Instead of writing to a temporary file on disk, we use an **in-memory copy-on-write** strategy:
+
+1. **Create Working Copy**: When a WRITE starts, clone the entire file content
+2. **Modify Working Copy**: All edits happen on this copy
+3. **Readers See Original**: Other clients reading the file see the unchanged original
+4. **Atomic Swap**: Only when ETIRW is received, atomically replace original with working copy
+5. **Persist to Disk**: Save to disk with atomic rename (.tmp → final)
+
+```c
+void handle_client_write(int client_sock, const char* filename, 
+                        int sentence_num, int nm_sock) {
+    InMemFile* file = (InMemFile*)hm_get(file_cache, filename);
+    
+    // Get target sentence from ORIGINAL content
+    SentenceNode* target_sentence = get_sentence_at_index(file->content, sentence_num);
+    
+    // Try to acquire lock (non-blocking)
+    int lock_result = pthread_mutex_trylock(&target_sentence->lock);
+    if (lock_result != 0) {
+        send(client_sock, "FAILURE Sentence is currently locked.\n", 40, 0);
+        return;
+    }
+    
+    // *** CRITICAL: Create working copy ***
+    // Readers will continue to see file->content (original)
+    // Writer will modify working_copy
+    FileContent* working_copy = clone_file_content(file->content);
+    
+    // Get the sentence from working copy to modify
+    SentenceNode* working_sentence = get_sentence_at_index(working_copy, sentence_num);
+    
+    send(client_sock, "SUCCESS Sentence locked. Ready for word updates.\n", 50, 0);
+    
+    // Interactive editing loop
+    while (1) {
+        recv(client_sock, buffer, sizeof(buffer) - 1, 0);
+        
+        if (strcmp(buffer, "ETIRW") == 0) {
+            break; // Done editing
+        }
+        
+        // Parse: "<word_index> <content>"
+        sscanf(buffer, "%d %[^\n]", &word_index, word_content);
+        
+        // Modify WORKING_SENTENCE (not the original)
+        insert_word_into_sentence(working_sentence, word_index, word_content);
+        
+        send(client_sock, "ACK\n", 4, 0);
+    }
+    
+    // *** ATOMIC SWAP ***
+    // This is the ONLY point where readers might be affected
+    FileContent* old_content = file->content;
+    file->content = working_copy;  // Atomic pointer swap
+    
+    // Unlock the sentence in OLD content
+    pthread_mutex_unlock(&target_sentence->lock);
+    
+    // Free old content
+    free_file_content(old_content);
+    
+    // Persist to disk atomically
+    save_file_to_disk(filepath, file);  // Uses .tmp then rename
+}
+```
+
+**Why This Works**:
+
+1. **Isolation**: Writer works on separate copy, readers unaffected
+2. **Atomicity**: Pointer swap is atomic at machine level
+3. **No Disk I/O During Edit**: Fast, happens entirely in memory
+4. **Atomic Disk Persistence**: Write to .tmp, then rename (atomic operation in POSIX)
+5. **Lock Only One Sentence**: Other sentences can be edited concurrently
+
+**Timeline Example**:
+```
+Time  | Writer (Client A)           | Reader (Client B)
+------|-----------------------------|---------------------------------
+T0    | WRITE file 0               | 
+T1    | Working copy created       | READ file → sees ORIGINAL
+T2    | Modifying working copy     | READ file → sees ORIGINAL
+T3    | Still modifying...         | READ file → sees ORIGINAL
+T4    | ETIRW received             | 
+T5    | Atomic swap happens        | 
+T6    | Lock released              | READ file → sees NEW version
+```
+
+#### Part B: Delimiter Handling
 
 ```c
 void handle_client_write(int client_sock, const char* filename, 
@@ -581,7 +677,164 @@ void* hm_get(HashMap *map, const char *key) {
 }
 ```
 
-### 2. Data Persistence
+### 2. LRU Cache for Search Results
+
+**Requirement**: "Caching should be implemented for recent searches to expedite subsequent requests for the same data."
+
+**Implementation**: 50-entry LRU (Least Recently Used) cache at Name Server level.
+
+**Data Structure**:
+```c
+#define CACHE_SIZE 50
+
+typedef struct CacheEntry {
+    char key[MAX_PATH_LEN];           // Filename being searched
+    FileInfo* cached_file;            // Pointer to FileInfo (not owned by cache)
+    time_t last_access;               // Timestamp for LRU eviction
+    int valid;                        // 1 if entry is valid, 0 if empty
+} CacheEntry;
+
+CacheEntry search_cache[CACHE_SIZE];
+pthread_mutex_t cache_lock = PTHREAD_MUTEX_INITIALIZER;
+```
+
+**Cache Operations**:
+
+1. **Cache Lookup** - O(CACHE_SIZE) linear search:
+```c
+FileInfo* cache_get(const char* filename) {
+    pthread_mutex_lock(&cache_lock);
+    
+    for (int i = 0; i < CACHE_SIZE; i++) {
+        if (search_cache[i].valid && 
+            strcmp(search_cache[i].key, filename) == 0) {
+            // Cache hit! Update access time
+            search_cache[i].last_access = time(NULL);
+            FileInfo* result = search_cache[i].cached_file;
+            pthread_mutex_unlock(&cache_lock);
+            printf("CACHE HIT: '%s'\n", filename);
+            return result;
+        }
+    }
+    
+    pthread_mutex_unlock(&cache_lock);
+    printf("CACHE MISS: '%s'\n", filename);
+    return NULL;
+}
+```
+
+2. **Cache Insertion** - LRU eviction:
+```c
+void cache_put(const char* filename, FileInfo* file) {
+    pthread_mutex_lock(&cache_lock);
+    
+    // Check if already in cache (update existing)
+    for (int i = 0; i < CACHE_SIZE; i++) {
+        if (search_cache[i].valid && 
+            strcmp(search_cache[i].key, filename) == 0) {
+            search_cache[i].cached_file = file;
+            search_cache[i].last_access = time(NULL);
+            pthread_mutex_unlock(&cache_lock);
+            return;
+        }
+    }
+    
+    // Find empty slot or LRU victim
+    int lru_idx = 0;
+    time_t oldest_time = time(NULL);
+    int found_empty = 0;
+    
+    for (int i = 0; i < CACHE_SIZE; i++) {
+        if (!search_cache[i].valid) {
+            lru_idx = i;
+            found_empty = 1;
+            break;
+        }
+        if (search_cache[i].last_access < oldest_time) {
+            oldest_time = search_cache[i].last_access;
+            lru_idx = i;  // This is the LRU victim
+        }
+    }
+    
+    // Insert into cache (possibly evicting LRU entry)
+    strncpy(search_cache[lru_idx].key, filename, MAX_PATH_LEN - 1);
+    search_cache[lru_idx].cached_file = file;
+    search_cache[lru_idx].last_access = time(NULL);
+    search_cache[lru_idx].valid = 1;
+    
+    pthread_mutex_unlock(&cache_lock);
+}
+```
+
+3. **Cache Invalidation** - Called on file deletion:
+```c
+void cache_invalidate(const char* filename) {
+    pthread_mutex_lock(&cache_lock);
+    
+    for (int i = 0; i < CACHE_SIZE; i++) {
+        if (search_cache[i].valid && 
+            strcmp(search_cache[i].key, filename) == 0) {
+            search_cache[i].valid = 0;
+            search_cache[i].cached_file = NULL;
+            printf("CACHE INVALIDATE: '%s'\n", filename);
+            pthread_mutex_unlock(&cache_lock);
+            return;
+        }
+    }
+    
+    pthread_mutex_unlock(&cache_lock);
+}
+```
+
+**Integration with File Lookups**:
+
+All file search operations now go through the cache:
+```c
+FileInfo* get_file_with_cache(const char* filename) {
+    // Try cache first
+    FileInfo* cached = cache_get(filename);
+    if (cached) {
+        return cached;  // Cache hit!
+    }
+    
+    // Cache miss - look up in hashmap
+    FileInfo* file = hm_get(file_map, filename);
+    if (file) {
+        cache_put(filename, file);  // Populate cache
+    }
+    return file;
+}
+
+// Used in all handlers:
+void handle_info(int sock, const char* buffer, const char* user) {
+    char filename[MAX_PATH_LEN];
+    sscanf(buffer, "%*s %s", filename);
+    
+    FileInfo* file = get_file_with_cache(filename);  // Cache-aware lookup
+    if (!file) {
+        send_response(sock, ERR_FILE_NOT_FOUND, "File not found.");
+        return;
+    }
+    // ... rest of handler
+}
+```
+
+**Performance Impact**:
+
+- **Cache Hit**: O(CACHE_SIZE) = O(50) linear search (very fast for small cache)
+- **Cache Miss**: O(CACHE_SIZE) + O(1) hashmap lookup (still fast)
+- **Typical Workload**: Repeated searches for the same files (e.g., `INFO`, `READ`, `WRITE` on same file) benefit from instant cache hits
+
+**Thread Safety**:
+- All cache operations protected by `cache_lock` mutex
+- No race conditions between concurrent file lookups
+- Cache entries store pointers to FileInfo (owned by `file_map`), not copies
+
+**Cache Invalidation Points**:
+- File deletion: `handle_delete()` calls `cache_invalidate(filename)`
+- File modification: Not invalidated (FileInfo metadata updated in place via pointer)
+
+### 3. Data Persistence
 
 **Challenge**: Keep files across SS restarts.
 
@@ -609,7 +862,7 @@ void ss_init(const char* storage_dir) {
 }
 ```
 
-### 3. Access Control
+### 4. Access Control
 
 ```c
 AccessPermission get_permission(FileInfo* file, const char* username) {
@@ -637,7 +890,7 @@ if (get_permission(file, user) < PERM_READ) {
 }
 ```
 
-### 4. Error Handling
+### 5. Error Handling
 
 **Comprehensive error codes**:
 ```c
@@ -683,7 +936,81 @@ printf("LOG: Sent content of '%s' to client socket %d.\n",
        filename, client_sock);
 ```
 
-### 6. STREAM Operation
+### 6. File Deletion Protection
+
+**Challenge**: Prevent file deletion while someone is editing it.
+
+**Solution**: Check all sentence locks before allowing deletion.
+
+```c
+// In ss_utils.c
+int is_file_locked(const char* filename) {
+    InMemFile* file = (InMemFile*)hm_get(file_cache, filename);
+    if (!file) return 0;
+
+    SentenceNode* current_sentence = file->content->head_sentence;
+    while (current_sentence) {
+        // Try to lock (non-blocking)
+        int lock_result = pthread_mutex_trylock(&current_sentence->lock);
+        
+        if (lock_result != 0) {
+            // This sentence is locked - someone is editing
+            return 1;
+        } else {
+            // We got the lock, unlock immediately
+            pthread_mutex_unlock(&current_sentence->lock);
+        }
+        
+        current_sentence = current_sentence->next;
+    }
+    
+    return 0; // No sentences locked
+}
+
+// In storage_server.c - REQ_DELETE handling
+if (strcmp(command, REQ_DELETE) == 0) {
+    // Check if file is being edited
+    if (is_file_locked(filename)) {
+        send(nm_sock, "FAILURE File is currently being edited. Cannot delete.", 55, 0);
+        printf("CMD: FAILED to delete file '%s' - file is locked\n", filename);
+    }
+    else if (remove(filepath) == 0) {
+        // Remove from cache
+        void *val = hm_get(file_cache, filename);
+        hm_remove(file_cache, filename);
+        free_in_mem_file(val);
+        
+        send(nm_sock, RESP_SUCCESS, strlen(RESP_SUCCESS), 0);
+        printf("CMD: Deleted file '%s'\n", filename);
+    }
+    else {
+        send(nm_sock, RESP_FAILURE, strlen(RESP_FAILURE), 0);
+    }
+}
+```
+
+**How it works**:
+1. Before deletion, iterate through all sentences
+2. Try to acquire lock on each sentence (non-blocking)
+3. If ANY sentence lock fails, abort deletion
+4. If all locks succeed, immediately release them and proceed with deletion
+
+**Example Scenario**:
+```
+Client A: WRITE file.txt 0
+          (editing in progress...)
+
+Client B: DELETE file.txt
+          → ERROR: "File is currently being edited. Cannot delete."
+
+Client A: ETIRW
+          (editing complete, lock released)
+
+Client B: DELETE file.txt
+          → SUCCESS: File deleted
+```
+
+### 7. STREAM Operation
 
 **Challenge**: Send file word-by-word with delays.
 
