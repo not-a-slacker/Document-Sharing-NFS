@@ -142,6 +142,7 @@ AccessPermission get_permission(FileInfo* file, const char* username);
 void send_response(int sock, ErrorCode code, const char* message); // Helper for consistent responses
 void update_file_metadata(FileInfo* file); // Helper to update file metadata from storage server
 FileInfo* get_file_with_cache(const char* filename); // Helper to get file with caching
+void format_time_offset(time_t t, const char* fmt, char* buf, size_t bufsize); // Format time with +5.5 hour offset
 
 // Command handlers
 void handle_client_register(int sock, const char* buffer, char* current_user);
@@ -547,8 +548,8 @@ void handle_view(int sock, const char* buffer, const char* user) {
                 }
                 
                 if (show_details) {
-                    char last_access_time_str[20];
-                    strftime(last_access_time_str, sizeof(last_access_time_str), "%Y-%m-%d %H:%M", localtime(&file->last_accessed_at));
+                    char last_access_time_str[32];
+                    format_time_offset(file->last_accessed_at, "%Y-%m-%d %H:%M", last_access_time_str, sizeof(last_access_time_str));
                     snprintf(temp_line, sizeof(temp_line), "| %-16s | %-5d | %-5ld | %-16s | %-5s |\n",
                              file->filename, file->word_count, file->size, last_access_time_str, file->owner);
                 } else {
@@ -591,11 +592,11 @@ void handle_info(int sock, const char* buffer, const char* user) {
     update_file_metadata(file);
 
     char response[MAX_MSG_LEN];
-    char created_time[20], modified_time[20], last_accessed_time[20];
-    strftime(created_time, sizeof(created_time), "%Y-%m-%d %H:%M:%S", localtime(&file->created_at));
-    strftime(modified_time, sizeof(modified_time), "%Y-%m-%d %H:%M:%S", localtime(&file->modified_at));
-    strftime(last_accessed_time, sizeof(last_accessed_time), "%Y-%m-%d %H:%M:%S", localtime(&file->last_accessed_at));
-    
+    char created_time[32], modified_time[32], last_accessed_time[32];
+    format_time_offset(file->created_at, "%Y-%m-%d %H:%M:%S", created_time, sizeof(created_time));
+    format_time_offset(file->modified_at, "%Y-%m-%d %H:%M:%S", modified_time, sizeof(modified_time));
+    format_time_offset(file->last_accessed_at, "%Y-%m-%d %H:%M:%S", last_accessed_time, sizeof(last_accessed_time));
+
     snprintf(response, sizeof(response),
         "\n--> File: %s\n--> Owner: %s\n--> Created: %s\n--> Last Modified: %s\n--> Size: %ld bytes\n--> Access: ",
         file->filename, file->owner, created_time, modified_time, file->size);
@@ -723,7 +724,7 @@ void handle_read(int sock, const char* buffer, const char* user) {
 
     // Update file metadata
     update_file_metadata(file);
-    file->modified_at = time(NULL);
+    // file->modified_at = time(NULL);
 
     // NM sends the SS connection info to the client
     char response_msg[MAX_MSG_LEN];
@@ -766,7 +767,9 @@ void handle_write(int sock, const char* buffer, const char* user) {
     send(sock, response_msg, strlen(response_msg), 0);
     printf("INFO: Sent SS connection info to client for WRITE '%s': %s:%d\n", filename, target_ss->ip_addr, target_ss->client_port);
 
-    // Update last accessed time and user (last modified will be updated by SS after actual write)
+    file->modified_at = time(NULL);
+
+    // Update last accessed time and user 
     file->last_accessed_at = time(NULL);
     strncpy(file->last_accessed_by, user, MAX_USERNAME_LEN - 1);
     file->last_accessed_by[MAX_USERNAME_LEN - 1] = '\0';
@@ -793,9 +796,23 @@ void handle_list_users(int sock) {
     }
 }
 
-
 // --- Utility Functions ---
-
+// Format a time_t with a +5.5 hour offset and write it using fmt (strftime format).
+// This ensures displayed times are 5 hours 30 minutes ahead of stored timestamps.
+void format_time_offset(time_t t, const char* fmt, char* buf, size_t bufsize) {
+    if (!buf || bufsize == 0) return;
+    // 5.5 hours = 5*3600 + 30*60 = 19800 seconds
+    const time_t OFFSET_SEC = 5 * 3600 + 30 * 60;
+    time_t adjusted = t + OFFSET_SEC;
+    struct tm tm_buf;
+    // Use thread-safe localtime_r
+    if (localtime_r(&adjusted, &tm_buf) == NULL) {
+        buf[0] = '\0';
+        return;
+    }
+    strftime(buf, bufsize, fmt, &tm_buf);
+}
+ 
 // Helper function to get file with caching
 FileInfo* get_file_with_cache(const char* filename) {
     // Try cache first
