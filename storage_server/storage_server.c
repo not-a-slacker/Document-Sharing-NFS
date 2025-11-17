@@ -121,6 +121,17 @@ void *listen_for_nm_commands(void *arg)
 
         if (strcmp(command, REQ_CREATE) == 0)
         {
+            // Ensure parent directory exists
+            char parent_dir[MAX_PATH_LEN];
+            snprintf(parent_dir, sizeof(parent_dir), "%s", filepath);
+            char* last_slash = strrchr(parent_dir, '/');
+            if (last_slash && last_slash != parent_dir) {
+                *last_slash = '\0';
+                char mkdir_cmd[MAX_PATH_LEN + 50];
+                snprintf(mkdir_cmd, sizeof(mkdir_cmd), "mkdir -p \"%s\"", parent_dir);
+                system(mkdir_cmd);
+            }
+            
             FILE *fp = fopen(filepath, "w");
             if (fp)
             {
@@ -182,6 +193,205 @@ void *listen_for_nm_commands(void *arg)
                     send(nm_sock, response, strlen(response), 0);
                     free(content_str);
                 }
+            }
+        }
+        else if (strcmp(command, REQ_CREATE_FOLDER) == 0) {
+            // Create a folder in the storage directory
+            char folderpath[MAX_PATH_LEN];
+            snprintf(folderpath, sizeof(folderpath), "%s/%s", STORAGE_DIR, filename);
+            
+            // Create folder with mkdir -p equivalent (recursive)
+            char mkdir_cmd[MAX_PATH_LEN + 50];
+            snprintf(mkdir_cmd, sizeof(mkdir_cmd), "mkdir -p \"%s\"", folderpath);
+            
+            if (system(mkdir_cmd) == 0) {
+                send(nm_sock, RESP_SUCCESS, strlen(RESP_SUCCESS), 0);
+                printf("CMD: Created folder '%s'\n", filename);
+            } else {
+                send(nm_sock, RESP_FAILURE, strlen(RESP_FAILURE), 0);
+                printf("CMD: FAILED to create folder '%s'\n", filename);
+            }
+        }
+        else if (strcmp(command, REQ_MOVE) == 0) {
+            // Parse: REQ_MOVE <old_filename> <new_filename>
+            char old_filename[MAX_PATH_LEN], new_filename[MAX_PATH_LEN];
+            if (sscanf(buffer, "%*s %s %s", old_filename, new_filename) == 2) {
+                char old_path[MAX_PATH_LEN], new_path[MAX_PATH_LEN];
+                snprintf(old_path, sizeof(old_path), "%s/%s", STORAGE_DIR, old_filename);
+                snprintf(new_path, sizeof(new_path), "%s/%s", STORAGE_DIR, new_filename);
+                
+                // Ensure parent directory of destination exists
+                char parent_dir[MAX_PATH_LEN];
+                snprintf(parent_dir, sizeof(parent_dir), "%s/%s", STORAGE_DIR, new_filename);
+                char* last_slash = strrchr(parent_dir, '/');
+                if (last_slash) {
+                    *last_slash = '\0';
+                    char mkdir_cmd[MAX_PATH_LEN + 50];
+                    snprintf(mkdir_cmd, sizeof(mkdir_cmd), "mkdir -p \"%s\"", parent_dir);
+                    system(mkdir_cmd);
+                }
+                
+                // Move the file
+                if (rename(old_path, new_path) == 0) {
+                    // Update in-memory cache
+                    InMemFile* file = (InMemFile*)hm_get(file_cache, old_filename);
+                    if (file) {
+                        hm_remove(file_cache, old_filename);
+                        hm_put(file_cache, new_filename, file);
+                    }
+                    
+                    send(nm_sock, RESP_SUCCESS, strlen(RESP_SUCCESS), 0);
+                    printf("CMD: Moved file '%s' to '%s'\n", old_filename, new_filename);
+                } else {
+                    send(nm_sock, RESP_FAILURE, strlen(RESP_FAILURE), 0);
+                    printf("CMD: FAILED to move file '%s' to '%s'\n", old_filename, new_filename);
+                }
+            } else {
+                send(nm_sock, RESP_FAILURE, strlen(RESP_FAILURE), 0);
+                printf("CMD: INVALID move command format\n");
+            }
+        }
+        else if (strcmp(command, REQ_CHECKPOINT) == 0) {
+            // Parse: REQ_CHECKPOINT <filename> <tag>
+            char tag[MAX_CHECKPOINT_TAG_LEN];
+            if (sscanf(buffer, "%*s %s %s", filename, tag) == 2) {
+                InMemFile* file = (InMemFile*)hm_get(file_cache, filename);
+                if (file && file->content) {
+                    // Create checkpoint directory if it doesn't exist
+                    char checkpoint_dir[MAX_PATH_LEN];
+                    snprintf(checkpoint_dir, sizeof(checkpoint_dir), "%s/.checkpoints", STORAGE_DIR);
+                    char mkdir_cmd[MAX_PATH_LEN + 50];
+                    snprintf(mkdir_cmd, sizeof(mkdir_cmd), "mkdir -p \"%s\"", checkpoint_dir);
+                    system(mkdir_cmd);
+                    
+                    // Create checkpoint file with tag
+                    char checkpoint_path[MAX_PATH_LEN];
+                    snprintf(checkpoint_path, sizeof(checkpoint_path), "%s/%s.%s", 
+                            checkpoint_dir, filename, tag);
+                    
+                    // Replace '/' in filename with '_' for checkpoint file
+                    for (int i = 0; checkpoint_path[i]; i++) {
+                        if (checkpoint_path[i] == '/' && i > strlen(checkpoint_dir)) {
+                            checkpoint_path[i] = '_';
+                        }
+                    }
+                    
+                    // Save current content as checkpoint
+                    InMemFile checkpoint_copy;
+                    checkpoint_copy.content = clone_file_content(file->content);
+                    checkpoint_copy.undo_backup = NULL;
+                    
+                    if (save_file_to_disk(checkpoint_path, &checkpoint_copy) == 0) {
+                        free_file_content(checkpoint_copy.content);
+                        send(nm_sock, RESP_SUCCESS, strlen(RESP_SUCCESS), 0);
+                        printf("CMD: Created checkpoint '%s' for file '%s'\n", tag, filename);
+                    } else {
+                        if (checkpoint_copy.content) free_file_content(checkpoint_copy.content);
+                        send(nm_sock, RESP_FAILURE, strlen(RESP_FAILURE), 0);
+                        printf("CMD: FAILED to create checkpoint '%s' for '%s'\n", tag, filename);
+                    }
+                } else {
+                    send(nm_sock, RESP_FAILURE, strlen(RESP_FAILURE), 0);
+                    printf("CMD: File '%s' not found for checkpoint\n", filename);
+                }
+            } else {
+                send(nm_sock, RESP_FAILURE, strlen(RESP_FAILURE), 0);
+            }
+        }
+        else if (strcmp(command, REQ_VIEWCHECKPOINT) == 0) {
+            // Parse: REQ_VIEWCHECKPOINT <filename> <tag>
+            char tag[MAX_CHECKPOINT_TAG_LEN];
+            if (sscanf(buffer, "%*s %s %s", filename, tag) == 2) {
+                char checkpoint_dir[MAX_PATH_LEN];
+                snprintf(checkpoint_dir, sizeof(checkpoint_dir), "%s/.checkpoints", STORAGE_DIR);
+                
+                char checkpoint_path[MAX_PATH_LEN];
+                snprintf(checkpoint_path, sizeof(checkpoint_path), "%s/%s.%s", 
+                        checkpoint_dir, filename, tag);
+                
+                // Replace '/' with '_'
+                for (int i = 0; checkpoint_path[i]; i++) {
+                    if (checkpoint_path[i] == '/' && i > strlen(checkpoint_dir)) {
+                        checkpoint_path[i] = '_';
+                    }
+                }
+                
+                // Load checkpoint file
+                InMemFile* checkpoint = load_file_from_disk(checkpoint_path);
+                if (checkpoint && checkpoint->content) {
+                    char* content_str = file_content_to_string(checkpoint->content);
+                    if (content_str) {
+                        char response[MAX_MSG_LEN * 2];
+                        snprintf(response, sizeof(response), "%s\n%s", RESP_SUCCESS, content_str);
+                        send(nm_sock, response, strlen(response), 0);
+                        free(content_str);
+                        printf("CMD: Sent checkpoint '%s' content for '%s'\n", tag, filename);
+                    } else {
+                        send(nm_sock, RESP_FAILURE, strlen(RESP_FAILURE), 0);
+                    }
+                    free_in_mem_file(checkpoint);
+                } else {
+                    send(nm_sock, RESP_FAILURE, strlen(RESP_FAILURE), 0);
+                    printf("CMD: Checkpoint '%s' not found for '%s'\n", tag, filename);
+                }
+            } else {
+                send(nm_sock, RESP_FAILURE, strlen(RESP_FAILURE), 0);
+            }
+        }
+        else if (strcmp(command, REQ_REVERT) == 0) {
+            // Parse: REQ_REVERT <filename> <tag>
+            char tag[MAX_CHECKPOINT_TAG_LEN];
+            if (sscanf(buffer, "%*s %s %s", filename, tag) == 2) {
+                char checkpoint_dir[MAX_PATH_LEN];
+                snprintf(checkpoint_dir, sizeof(checkpoint_dir), "%s/.checkpoints", STORAGE_DIR);
+                
+                char checkpoint_path[MAX_PATH_LEN];
+                snprintf(checkpoint_path, sizeof(checkpoint_path), "%s/%s.%s", 
+                        checkpoint_dir, filename, tag);
+                
+                // Replace '/' with '_'
+                for (int i = 0; checkpoint_path[i]; i++) {
+                    if (checkpoint_path[i] == '/' && i > strlen(checkpoint_dir)) {
+                        checkpoint_path[i] = '_';
+                    }
+                }
+                
+                // Load checkpoint
+                InMemFile* checkpoint = load_file_from_disk(checkpoint_path);
+                if (checkpoint && checkpoint->content) {
+                    // Replace current file content with checkpoint
+                    InMemFile* current_file = (InMemFile*)hm_get(file_cache, filename);
+                    if (current_file) {
+                        // Free old content
+                        if (current_file->content) free_file_content(current_file->content);
+                        if (current_file->undo_backup) free_file_content(current_file->undo_backup);
+                        
+                        // Set new content from checkpoint
+                        current_file->content = checkpoint->content;
+                        current_file->undo_backup = NULL;
+                        checkpoint->content = NULL;  // Prevent double free
+                        
+                        // Save to disk
+                        char filepath[MAX_PATH_LEN];
+                        snprintf(filepath, sizeof(filepath), "%s/%s", STORAGE_DIR, filename);
+                        if (save_file_to_disk(filepath, current_file) == 0) {
+                            send(nm_sock, RESP_SUCCESS, strlen(RESP_SUCCESS), 0);
+                            printf("CMD: Reverted file '%s' to checkpoint '%s'\n", filename, tag);
+                        } else {
+                            send(nm_sock, RESP_FAILURE, strlen(RESP_FAILURE), 0);
+                            printf("CMD: FAILED to save reverted file '%s'\n", filename);
+                        }
+                    } else {
+                        send(nm_sock, RESP_FAILURE, strlen(RESP_FAILURE), 0);
+                        printf("CMD: Current file '%s' not found in cache\n", filename);
+                    }
+                    free_in_mem_file(checkpoint);
+                } else {
+                    send(nm_sock, RESP_FAILURE, strlen(RESP_FAILURE), 0);
+                    printf("CMD: Checkpoint '%s' not found for '%s'\n", tag, filename);
+                }
+            } else {
+                send(nm_sock, RESP_FAILURE, strlen(RESP_FAILURE), 0);
             }
         }
     }

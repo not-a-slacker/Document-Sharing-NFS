@@ -43,6 +43,18 @@ int is_sentence_delimiter(char c);
 // Helper to count non-delimiter words in a sentence (for WRITE validation)
 int count_non_delimiter_words(SentenceNode* sentence);
 
+// --- Path Manipulation Utilities (for folder hierarchy) ---
+// Normalizes a path (removes redundant slashes, handles relative paths)
+void normalize_path(const char* path, char* normalized);
+// Gets the parent directory of a path ("folder/subfolder/file" -> "folder/subfolder")
+void get_parent_path(const char* path, char* parent);
+// Gets the basename of a path ("folder/subfolder/file" -> "file")
+void get_basename(const char* path, char* basename);
+// Checks if a path is valid (no . or .. or invalid characters)
+int is_valid_path(const char* path);
+// Joins two paths ("folder", "file" -> "folder/file")
+void join_paths(const char* base, const char* name, char* result);
+
 // --- Error Handling Utility ---
 const char* get_error_message(ErrorCode code);
 

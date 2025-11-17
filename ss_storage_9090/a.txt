@@ -1,1 +1,1 @@
-word00 word01 . word 10 word11 ! word21 word14     word15 . . .  word200 word20 word21
+bye

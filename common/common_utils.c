@@ -624,6 +624,116 @@ FileContent* parse_string_to_file_content(const char* raw_content) {
 }
 
 
+// --- Path Manipulation Utilities ---
+
+// Normalizes a path by removing redundant slashes and trailing slashes
+void normalize_path(const char* path, char* normalized) {
+    if (!path || !normalized) return;
+    
+    int i = 0, j = 0;
+    int len = strlen(path);
+    int last_was_slash = 0;
+    
+    for (i = 0; i < len; i++) {
+        if (path[i] == '/') {
+            if (!last_was_slash && j > 0) {  // Don't add leading slash, avoid double slashes
+                normalized[j++] = '/';
+            }
+            last_was_slash = 1;
+        } else {
+            normalized[j++] = path[i];
+            last_was_slash = 0;
+        }
+    }
+    
+    // Remove trailing slash if present (except for root)
+    if (j > 1 && normalized[j-1] == '/') {
+        j--;
+    }
+    
+    normalized[j] = '\0';
+    
+    // If result is empty, set to current directory marker (optional)
+    if (j == 0) {
+        normalized[0] = '\0';  // Empty path represents root/current
+    }
+}
+
+// Gets the parent directory of a path
+void get_parent_path(const char* path, char* parent) {
+    if (!path || !parent) return;
+    
+    char normalized[MAX_PATH_LEN];
+    normalize_path(path, normalized);
+    
+    // Find last slash
+    char* last_slash = strrchr(normalized, '/');
+    if (last_slash) {
+        int parent_len = last_slash - normalized;
+        strncpy(parent, normalized, parent_len);
+        parent[parent_len] = '\0';
+    } else {
+        parent[0] = '\0';  // No parent (root level)
+    }
+}
+
+// Gets the basename (filename or last component) of a path
+void get_basename(const char* path, char* basename) {
+    if (!path || !basename) return;
+    
+    char normalized[MAX_PATH_LEN];
+    normalize_path(path, normalized);
+    
+    // Find last slash
+    char* last_slash = strrchr(normalized, '/');
+    if (last_slash) {
+        strcpy(basename, last_slash + 1);
+    } else {
+        strcpy(basename, normalized);
+    }
+}
+
+// Checks if a path is valid (no .. or . components, no invalid characters)
+int is_valid_path(const char* path) {
+    if (!path || strlen(path) == 0) return 0;
+    if (strlen(path) >= MAX_PATH_LEN) return 0;
+    
+    // Check for invalid patterns
+    if (strstr(path, "..") != NULL) return 0;  // No parent directory references
+    if (strstr(path, "//") != NULL) return 0;  // No double slashes
+    if (path[0] == '/') return 0;  // No absolute paths (must be relative)
+    if (path[strlen(path)-1] == '/') return 0;  // No trailing slashes
+    
+    // Check for invalid characters (only alphanumeric, underscore, dash, dot, slash)
+    for (int i = 0; i < strlen(path); i++) {
+        char c = path[i];
+        if (!isalnum(c) && c != '_' && c != '-' && c != '.' && c != '/') {
+            return 0;
+        }
+    }
+    
+    return 1;
+}
+
+// Joins two paths
+void join_paths(const char* base, const char* name, char* result) {
+    if (!base || !name || !result) return;
+    
+    if (strlen(base) == 0) {
+        strcpy(result, name);
+    } else if (strlen(name) == 0) {
+        strcpy(result, base);
+    } else {
+        snprintf(result, MAX_PATH_LEN, "%s/%s", base, name);
+    }
+    
+    // Normalize the result
+    char temp[MAX_PATH_LEN];
+    strcpy(temp, result);
+    normalize_path(temp, result);
+}
+
+
 // --- Error Handling Utility ---
 
 const char* get_error_message(ErrorCode code) {
@@ -641,6 +751,9 @@ const char* get_error_message(ErrorCode code) {
         case ERR_INTERNAL_SERVER_ERROR: return "Internal server error.";
         case ERR_ACL_FULL: return "Access control list is full.";
         case ERR_USER_NOT_FOUND: return "Target user does not exist.";
+        case ERR_FOLDER_NOT_FOUND: return "Folder not found.";
+        case ERR_FOLDER_EXISTS: return "Folder already exists.";
+        case ERR_INVALID_PATH: return "Invalid path.";
         default: return "Unknown error.";
     }
 }

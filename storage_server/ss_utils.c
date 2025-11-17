@@ -16,33 +16,64 @@ HashMap* file_cache;
 
 // --- Core Utility Functions Implementation ---
 
-void ss_init(const char* storage_dir) {
-    file_cache = hm_create();
-    DIR *d;
+// Helper function to recursively load files from a directory
+void load_files_recursive(const char* storage_dir, const char* relative_path) {
+    char full_path[MAX_PATH_LEN];
+    if (relative_path && strlen(relative_path) > 0) {
+        snprintf(full_path, sizeof(full_path), "%s/%s", storage_dir, relative_path);
+    } else {
+        snprintf(full_path, sizeof(full_path), "%s", storage_dir);
+    }
+    
+    DIR *d = opendir(full_path);
+    if (!d) return;
+    
     struct dirent *dir;
-    d = opendir(storage_dir);
-    if (d) {
-        printf("INFO: Loading existing files from '%s'...\n", storage_dir);
-        while ((dir = readdir(d)) != NULL) {
-            // Skip '.' and '..'
-            if (strcmp(dir->d_name, ".") == 0 || strcmp(dir->d_name, "..") == 0) {
-                continue;
-            }
-            // Skip directories for now (no hierarchical support yet)
-            if (dir->d_type == DT_REG) { // Regular file
-                char filepath[MAX_PATH_LEN];
-                snprintf(filepath, sizeof(filepath), "%s/%s", storage_dir, dir->d_name);
-                
-                InMemFile* file_data = load_file_from_disk(filepath);
+    while ((dir = readdir(d)) != NULL) {
+        // Skip '.' and '..'
+        if (strcmp(dir->d_name, ".") == 0 || strcmp(dir->d_name, "..") == 0) {
+            continue;
+        }
+        
+        // Construct relative path for this entry
+        char entry_relative[MAX_PATH_LEN];
+        if (relative_path && strlen(relative_path) > 0) {
+            snprintf(entry_relative, sizeof(entry_relative), "%s/%s", relative_path, dir->d_name);
+        } else {
+            snprintf(entry_relative, sizeof(entry_relative), "%s", dir->d_name);
+        }
+        
+        // Construct full path for this entry
+        char entry_full[MAX_PATH_LEN];
+        snprintf(entry_full, sizeof(entry_full), "%s/%s", full_path, dir->d_name);
+        
+        struct stat st;
+        if (stat(entry_full, &st) == 0) {
+            if (S_ISDIR(st.st_mode)) {
+                // Recursively load files from subdirectory
+                load_files_recursive(storage_dir, entry_relative);
+            } else if (S_ISREG(st.st_mode)) {
+                // Load regular file
+                InMemFile* file_data = load_file_from_disk(entry_full);
                 if (file_data) {
-                    hm_put(file_cache, dir->d_name, file_data);
-                    printf("  - Loaded file '%s'.\n", dir->d_name);
+                    hm_put(file_cache, entry_relative, file_data);
+                    printf("  - Loaded file '%s'.\n", entry_relative);
                 } else {
-                    fprintf(stderr, "ERROR: Could not load file '%s'.\n", dir->d_name);
+                    fprintf(stderr, "ERROR: Could not load file '%s'.\n", entry_relative);
                 }
             }
         }
+    }
+    closedir(d);
+}
+
+void ss_init(const char* storage_dir) {
+    file_cache = hm_create();
+    DIR *d = opendir(storage_dir);
+    if (d) {
         closedir(d);
+        printf("INFO: Loading existing files from '%s' (recursive)...\n", storage_dir);
+        load_files_recursive(storage_dir, NULL);
     } else {
         perror("Could not open storage directory");
     }

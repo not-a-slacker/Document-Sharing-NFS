@@ -57,7 +57,18 @@ int main() {
     printf("  WRITE <filename> <sentence_number>\n");
     printf("  INFO <filename>\n");
     printf("  EXEC <filename>\n");
-    printf("  LIST\n\n");
+    printf("  LIST\n");
+    printf("  CREATEFOLDER <foldername>\n");
+    printf("  MOVE <filename> <foldername>\n");
+    printf("  VIEWFOLDER <foldername>\n");
+    printf("  REQUESTACCESS -R|-W <filename>\n");
+    printf("  VIEWREQUESTS <filename>\n");
+    printf("  APPROVEREQUEST <filename> <username>\n");
+    printf("  DENYREQUEST <filename> <username>\n");
+    printf("  CHECKPOINT <filename> <tag>\n");
+    printf("  VIEWCHECKPOINT <filename> <tag>\n");
+    printf("  REVERT <filename> <tag>\n");
+    printf("  LISTCHECKPOINTS <filename>\n\n");
 
     while (1) {
         printf("> ");

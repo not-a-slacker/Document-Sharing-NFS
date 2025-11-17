@@ -19,6 +19,7 @@
 HashMap *client_map;
 HashMap *ss_map;
 HashMap *file_map;
+HashMap *folder_map;  // Track created folders (foldername -> StorageServerInfo*)
 
 // For Round-Robin SS selection
 StorageServerInfo* ss_list[100]; // Static array for simplicity
@@ -158,6 +159,17 @@ void handle_list_users(int sock); // NEW
 void handle_undo(int sock, const char* buffer, const char* user); // NEW
 void handle_stream(int sock, const char* buffer, const char* user); // NEW
 void handle_exec(int sock, const char* buffer, const char* user); // NEW
+void handle_create_folder(int sock, const char* buffer, const char* user); // Folder operations
+void handle_move(int sock, const char* buffer, const char* user); // Move file to folder
+void handle_view_folder(int sock, const char* buffer, const char* user); // View folder contents
+void handle_request_access(int sock, const char* buffer, const char* user); // Request access to file
+void handle_view_requests(int sock, const char* buffer, const char* user); // View pending requests
+void handle_approve_request(int sock, const char* buffer, const char* user); // Approve access request
+void handle_deny_request(int sock, const char* buffer, const char* user); // Deny access request
+void handle_checkpoint(int sock, const char* buffer, const char* user); // Create checkpoint
+void handle_view_checkpoint(int sock, const char* buffer, const char* user); // View checkpoint content
+void handle_revert(int sock, const char* buffer, const char* user); // Revert to checkpoint
+void handle_list_checkpoints(int sock, const char* buffer, const char* user); // List all checkpoints
 
 // --- Main Connection Handler ---
 void *handle_connection(void *socket_desc) {
@@ -229,6 +241,39 @@ void *handle_connection(void *socket_desc) {
         else if (strcmp(command, CMD_EXEC) == 0) { 
             handle_exec(sock, buffer, current_user);
         }
+        else if (strcmp(command, CMD_CREATEFOLDER) == 0) { 
+            handle_create_folder(sock, buffer, current_user);
+        }
+        else if (strcmp(command, CMD_MOVE) == 0) { 
+            handle_move(sock, buffer, current_user);
+        }
+        else if (strcmp(command, CMD_VIEWFOLDER) == 0) { 
+            handle_view_folder(sock, buffer, current_user);
+        }
+        else if (strcmp(command, CMD_REQUESTACCESS) == 0) { 
+            handle_request_access(sock, buffer, current_user);
+        }
+        else if (strcmp(command, CMD_VIEWREQUESTS) == 0) { 
+            handle_view_requests(sock, buffer, current_user);
+        }
+        else if (strcmp(command, CMD_APPROVEREQUEST) == 0) { 
+            handle_approve_request(sock, buffer, current_user);
+        }
+        else if (strcmp(command, CMD_DENYREQUEST) == 0) { 
+            handle_deny_request(sock, buffer, current_user);
+        }
+        else if (strcmp(command, CMD_CHECKPOINT) == 0) { 
+            handle_checkpoint(sock, buffer, current_user);
+        }
+        else if (strcmp(command, CMD_VIEWCHECKPOINT) == 0) { 
+            handle_view_checkpoint(sock, buffer, current_user);
+        }
+        else if (strcmp(command, CMD_REVERT) == 0) { 
+            handle_revert(sock, buffer, current_user);
+        }
+        else if (strcmp(command, CMD_LISTCHECKPOINTS) == 0) { 
+            handle_list_checkpoints(sock, buffer, current_user);
+        }
         else {
             send_response(sock, ERR_INVALID_COMMAND, "Unknown command.");
         }
@@ -256,6 +301,7 @@ int main() {
     client_map = hm_create();
     ss_map = hm_create();
     file_map = hm_create();
+    folder_map = hm_create();  // Initialize folder tracking
     init_cache();  // Initialize search result cache
     
     int server_sock;
@@ -440,6 +486,8 @@ void handle_create(int sock, const char* buffer, const char* user) {
             new_file->word_count = 0;
             new_file->sentence_count = 0;
             new_file->acl_count = 0;
+            new_file->request_count = 0;
+            new_file->checkpoint_count = 0;
             
             hm_put(file_map, filename, new_file);
             send_response(sock, ERR_NONE, "File created successfully.");
@@ -1021,4 +1069,853 @@ void handle_exec(int sock, const char* buffer, const char* user) {
     file->last_accessed_at = time(NULL);
     strncpy(file->last_accessed_by, user, MAX_USERNAME_LEN - 1);
     file->last_accessed_by[MAX_USERNAME_LEN - 1] = '\0';
+}
+
+// --- Folder Operation Handlers ---
+
+void handle_create_folder(int sock, const char* buffer, const char* user) {
+    char foldername[MAX_PATH_LEN];
+    if (sscanf(buffer, "%*s %s", foldername) != 1) {
+        send_response(sock, ERR_INVALID_ARGS, "Usage: CREATEFOLDER <foldername>");
+        return;
+    }
+
+    // Validate path
+    if (!is_valid_path(foldername)) {
+        send_response(sock, ERR_INVALID_PATH, "Invalid folder path. No '..' or absolute paths allowed.");
+        return;
+    }
+
+    // Normalize folder path
+    char normalized_folder[MAX_PATH_LEN];
+    normalize_path(foldername, normalized_folder);
+
+    // Check if folder already exists in folder_map
+    if (hm_get(folder_map, normalized_folder)) {
+        send_response(sock, ERR_FOLDER_EXISTS, "Folder already exists.");
+        return;
+    }
+
+    // Check if a file with this exact name exists
+    if (hm_get(file_map, normalized_folder)) {
+        send_response(sock, ERR_FOLDER_EXISTS, "A file with this name already exists.");
+        return;
+    }
+
+    // Select a storage server for the folder
+    pthread_mutex_lock(&ss_list_lock);
+    if (ss_count == 0) {
+        pthread_mutex_unlock(&ss_list_lock);
+        send_response(sock, ERR_SS_UNAVAILABLE, "No storage servers available.");
+        return;
+    }
+    StorageServerInfo* target_ss = ss_list[next_ss_idx];
+    next_ss_idx = (next_ss_idx + 1) % ss_count;
+    pthread_mutex_unlock(&ss_list_lock);
+
+    // Send folder creation request to SS
+    char req_msg[MAX_MSG_LEN];
+    snprintf(req_msg, sizeof(req_msg), "%s %s", REQ_CREATE_FOLDER, foldername);
+    if (send(target_ss->nm_socket_fd, req_msg, strlen(req_msg), 0) < 0) {
+        perror("Send folder creation request to SS failed");
+        send_response(sock, ERR_INTERNAL_SERVER_ERROR, "Failed to communicate with storage server.");
+        return;
+    }
+
+    // Wait for SS confirmation
+    char ss_resp[MAX_MSG_LEN];
+    int read_size = recv(target_ss->nm_socket_fd, ss_resp, sizeof(ss_resp) - 1, 0);
+    if (read_size <= 0) {
+        send_response(sock, ERR_INTERNAL_SERVER_ERROR, "No response from storage server.");
+        return;
+    }
+    ss_resp[read_size] = '\0';
+
+    char ss_resp_cmd[32];
+    sscanf(ss_resp, "%s", ss_resp_cmd);
+
+    if (strcmp(ss_resp_cmd, RESP_SUCCESS) == 0) {
+        // Track the folder in folder_map
+        hm_put(folder_map, normalized_folder, target_ss);
+        
+        send_response(sock, ERR_NONE, "Folder created successfully!");
+        printf("INFO: Folder '%s' created by '%s' on SS %s.\n", normalized_folder, user, target_ss->ip_addr);
+    } else {
+        send_response(sock, ERR_INTERNAL_SERVER_ERROR, "Storage server failed to create folder.");
+        printf("WARN: SS failed to create folder '%s'.\n", normalized_folder);
+    }
+}
+
+void handle_move(int sock, const char* buffer, const char* user) {
+    char filename[MAX_PATH_LEN], foldername[MAX_PATH_LEN];
+    if (sscanf(buffer, "%*s %s %s", filename, foldername) != 2) {
+        send_response(sock, ERR_INVALID_ARGS, "Usage: MOVE <filename> <foldername>");
+        return;
+    }
+
+    // Validate folder path
+    if (!is_valid_path(foldername)) {
+        send_response(sock, ERR_INVALID_PATH, "Invalid folder path.");
+        return;
+    }
+
+    // Normalize folder path
+    char normalized_folder[MAX_PATH_LEN];
+    normalize_path(foldername, normalized_folder);
+
+    // Check if destination folder exists
+    if (!hm_get(folder_map, normalized_folder)) {
+        // Also check if there are any files in this folder (folder might exist implicitly)
+        int folder_has_files = 0;
+        pthread_mutex_lock(&file_map->lock);
+        for (int i = 0; i < HASH_MAP_SIZE && !folder_has_files; i++) {
+            Node* current = file_map->buckets[i];
+            while (current) {
+                FileInfo* f = (FileInfo*)current->value;
+                int folder_len = strlen(normalized_folder);
+                if (strncmp(f->filename, normalized_folder, folder_len) == 0 && 
+                    f->filename[folder_len] == '/') {
+                    folder_has_files = 1;
+                    break;
+                }
+                current = current->next;
+            }
+        }
+        pthread_mutex_unlock(&file_map->lock);
+        
+        if (!folder_has_files) {
+            send_response(sock, ERR_FOLDER_NOT_FOUND, "Destination folder does not exist. Create it with CREATEFOLDER first.");
+            return;
+        }
+    }
+
+    // Get the file
+    FileInfo* file = get_file_with_cache(filename);
+    if (!file) {
+        send_response(sock, ERR_FILE_NOT_FOUND, "File not found.");
+        return;
+    }
+
+    // Check permissions (need write access to move)
+    if (get_permission(file, user) < PERM_WRITE) {
+        send_response(sock, ERR_ACCESS_DENIED, "Access denied. Write permission required to move file.");
+        return;
+    }
+
+    // Construct new filename
+    char new_filename[MAX_PATH_LEN];
+    char basename[MAX_PATH_LEN];
+    get_basename(filename, basename);
+    join_paths(normalized_folder, basename, new_filename);
+
+    // Check if destination already exists
+    if (hm_get(file_map, new_filename)) {
+        send_response(sock, ERR_FILE_EXISTS, "A file already exists at the destination.");
+        return;
+    }
+
+    // Get storage server
+    StorageServerInfo* target_ss = hm_get(ss_map, file->ss_key);
+    if (!target_ss) {
+        send_response(sock, ERR_SS_UNAVAILABLE, "Storage server for file is offline.");
+        return;
+    }
+
+    // Send move request to SS
+    char req_msg[MAX_MSG_LEN];
+    snprintf(req_msg, sizeof(req_msg), "%s %s %s", REQ_MOVE, filename, new_filename);
+    if (send(target_ss->nm_socket_fd, req_msg, strlen(req_msg), 0) < 0) {
+        perror("Send move request to SS failed");
+        send_response(sock, ERR_INTERNAL_SERVER_ERROR, "Failed to communicate with storage server.");
+        return;
+    }
+
+    // Wait for SS confirmation
+    char ss_resp[MAX_MSG_LEN];
+    int read_size = recv(target_ss->nm_socket_fd, ss_resp, sizeof(ss_resp) - 1, 0);
+    if (read_size <= 0) {
+        send_response(sock, ERR_INTERNAL_SERVER_ERROR, "No response from storage server.");
+        return;
+    }
+    ss_resp[read_size] = '\0';
+
+    char ss_resp_cmd[32];
+    sscanf(ss_resp, "%s", ss_resp_cmd);
+
+    if (strcmp(ss_resp_cmd, RESP_SUCCESS) == 0) {
+        // Update file info in hash map
+        cache_invalidate(filename);  // Invalidate old cache entry
+        hm_remove(file_map, filename);
+        strncpy(file->filename, new_filename, MAX_PATH_LEN - 1);
+        file->filename[MAX_PATH_LEN - 1] = '\0';
+        hm_put(file_map, new_filename, file);
+        cache_put(new_filename, file);  // Add to cache with new name
+
+        send_response(sock, ERR_NONE, "File moved successfully!");
+        printf("INFO: File '%s' moved to '%s' by '%s'.\n", filename, new_filename, user);
+    } else {
+        send_response(sock, ERR_INTERNAL_SERVER_ERROR, "Storage server failed to move file.");
+        printf("WARN: SS failed to move file '%s' to '%s'.\n", filename, new_filename);
+    }
+}
+
+void handle_view_folder(int sock, const char* buffer, const char* user) {
+    char foldername[MAX_PATH_LEN];
+    if (sscanf(buffer, "%*s %s", foldername) != 1) {
+        send_response(sock, ERR_INVALID_ARGS, "Usage: VIEWFOLDER <foldername>");
+        return;
+    }
+
+    // Validate path
+    if (!is_valid_path(foldername)) {
+        send_response(sock, ERR_INVALID_PATH, "Invalid folder path.");
+        return;
+    }
+
+    // Normalize folder path
+    char normalized_folder[MAX_PATH_LEN];
+    normalize_path(foldername, normalized_folder);
+
+    // Check if ANY files exist with this folder prefix OR if it's an explicitly created folder
+    int folder_exists = 0;
+    int file_count = 0;
+    int subfolder_count = 0;
+    char file_list[MAX_MSG_LEN * 2] = "";
+    char subfolder_list[MAX_MSG_LEN * 2] = "";
+    
+    // Track unique subfolders
+    char subfolders[100][MAX_PATH_LEN];
+    int subfolder_idx = 0;
+    
+    // Check if folder was explicitly created
+    if (hm_get(folder_map, normalized_folder)) {
+        folder_exists = 1;
+    }
+    
+    pthread_mutex_lock(&file_map->lock);
+    for (int i = 0; i < HASH_MAP_SIZE; i++) {
+        Node* current = file_map->buckets[i];
+        while (current) {
+            FileInfo* file = (FileInfo*)current->value;
+            
+            // Check if file is in this folder or its subfolders
+            int folder_len = strlen(normalized_folder);
+            if (strncmp(file->filename, normalized_folder, folder_len) == 0 && 
+                file->filename[folder_len] == '/') {
+                folder_exists = 1;  // Folder exists if files are in it
+                
+                // Get the rest of the path after the folder
+                const char* rest = file->filename + folder_len + 1;
+                char* slash_pos = strchr(rest, '/');
+                
+                if (slash_pos == NULL) {
+                    // File directly in this folder
+                    if (get_permission(file, user) >= PERM_READ) {
+                        char file_line[512];
+                        snprintf(file_line, sizeof(file_line), "  📄 %s (owner: %s)\n", rest, file->owner);
+                        if (strlen(file_list) + strlen(file_line) < sizeof(file_list) - 100) {
+                            strcat(file_list, file_line);
+                            file_count++;
+                        }
+                    }
+                } else {
+                    // File in a subfolder - extract subfolder name
+                    char subfolder_name[MAX_PATH_LEN];
+                    int subfolder_len = slash_pos - rest;
+                    strncpy(subfolder_name, rest, subfolder_len);
+                    subfolder_name[subfolder_len] = '\0';
+                    
+                    // Check if we've already listed this subfolder
+                    int already_listed = 0;
+                    for (int j = 0; j < subfolder_idx; j++) {
+                        if (strcmp(subfolders[j], subfolder_name) == 0) {
+                            already_listed = 1;
+                            break;
+                        }
+                    }
+                    
+                    if (!already_listed && subfolder_idx < 100) {
+                        strcpy(subfolders[subfolder_idx++], subfolder_name);
+                        char folder_line[512];
+                        snprintf(folder_line, sizeof(folder_line), "  📁 %s/\n", subfolder_name);
+                        if (strlen(subfolder_list) + strlen(folder_line) < sizeof(subfolder_list) - 100) {
+                            strcat(subfolder_list, folder_line);
+                            subfolder_count++;
+                        }
+                    }
+                }
+            }
+            current = current->next;
+        }
+    }
+    pthread_mutex_unlock(&file_map->lock);
+
+    // Also check for explicitly created empty subfolders
+    pthread_mutex_lock(&folder_map->lock);
+    for (int i = 0; i < HASH_MAP_SIZE; i++) {
+        Node* current = folder_map->buckets[i];
+        while (current) {
+            char* folder_path = current->key;
+            
+            // Check if this folder is a direct child of normalized_folder
+            int folder_len = strlen(normalized_folder);
+            if (strncmp(folder_path, normalized_folder, folder_len) == 0 && 
+                folder_path[folder_len] == '/') {
+                
+                const char* rest = folder_path + folder_len + 1;
+                if (strchr(rest, '/') == NULL) {
+                    // Direct child folder
+                    int already_listed = 0;
+                    for (int j = 0; j < subfolder_idx; j++) {
+                        if (strcmp(subfolders[j], rest) == 0) {
+                            already_listed = 1;
+                            break;
+                        }
+                    }
+                    
+                    if (!already_listed && subfolder_idx < 100) {
+                        strcpy(subfolders[subfolder_idx++], rest);
+                        char folder_line[512];
+                        snprintf(folder_line, sizeof(folder_line), "  📁 %s/\n", rest);
+                        if (strlen(subfolder_list) + strlen(folder_line) < sizeof(subfolder_list) - 100) {
+                            strcat(subfolder_list, folder_line);
+                            subfolder_count++;
+                        }
+                    }
+                }
+            }
+            current = current->next;
+        }
+    }
+    pthread_mutex_unlock(&folder_map->lock);
+
+    // If folder doesn't exist (not created and no files in it)
+    if (!folder_exists) {
+        send_response(sock, ERR_FOLDER_NOT_FOUND, "Folder does not exist. Create it with CREATEFOLDER first.");
+        return;
+    }
+
+    // Build final response
+    char final_response[MAX_MSG_LEN * 4];
+    snprintf(final_response, sizeof(final_response), 
+             "Contents of folder '%s':\n-------------------------------------------\n",
+             normalized_folder);
+    
+    // Show subfolders first
+    if (subfolder_count > 0) {
+        strcat(final_response, subfolder_list);
+    }
+    
+    // Then show files
+    if (file_count > 0) {
+        strcat(final_response, file_list);
+    }
+    
+    if (file_count == 0 && subfolder_count == 0) {
+        strcat(final_response, "  (empty)\n");
+    }
+    
+    strcat(final_response, "-------------------------------------------\n");
+    
+    char count_msg[128];
+    snprintf(count_msg, sizeof(count_msg), "Total: %d folder(s), %d file(s)\n", subfolder_count, file_count);
+    strcat(final_response, count_msg);
+
+    send_response(sock, ERR_NONE, final_response);
+    printf("INFO: User '%s' viewed folder '%s' (%d folders, %d files).\n", 
+           user, normalized_folder, subfolder_count, file_count);
+}
+
+// --- Access Request Handlers ---
+
+void handle_request_access(int sock, const char* buffer, const char* user) {
+    char flag[16], filename[MAX_PATH_LEN];
+    if (sscanf(buffer, "%*s %s %s", flag, filename) != 2) {
+        send_response(sock, ERR_INVALID_ARGS, "Usage: REQUESTACCESS -R|-W <filename>");
+        return;
+    }
+
+    // Parse permission flag
+    AccessPermission requested_perm;
+    if (strcmp(flag, "-R") == 0) {
+        requested_perm = PERM_READ;
+    } else if (strcmp(flag, "-W") == 0) {
+        requested_perm = PERM_WRITE;
+    } else {
+        send_response(sock, ERR_INVALID_ARGS, "Invalid flag. Use -R for read or -W for write.");
+        return;
+    }
+
+    // Get the file
+    FileInfo* file = get_file_with_cache(filename);
+    if (!file) {
+        send_response(sock, ERR_FILE_NOT_FOUND, "File not found.");
+        return;
+    }
+
+    // Check if user is the owner
+    if (strcmp(file->owner, user) == 0) {
+        send_response(sock, ERR_INVALID_ARGS, "You already own this file.");
+        return;
+    }
+
+    // Check if user already has access
+    if (get_permission(file, user) >= requested_perm) {
+        send_response(sock, ERR_INVALID_ARGS, "You already have this level of access.");
+        return;
+    }
+
+    // Check if there's already a pending request from this user
+    for (int i = 0; i < file->request_count; i++) {
+        if (strcmp(file->pending_requests[i].username, user) == 0) {
+            send_response(sock, ERR_INVALID_ARGS, "You already have a pending request for this file.");
+            return;
+        }
+    }
+
+    // Add request
+    if (file->request_count >= MAX_ACCESS_REQUESTS) {
+        send_response(sock, ERR_INTERNAL_SERVER_ERROR, "Too many pending requests for this file.");
+        return;
+    }
+
+    AccessRequest* req = &file->pending_requests[file->request_count++];
+    strncpy(req->username, user, MAX_USERNAME_LEN - 1);
+    req->username[MAX_USERNAME_LEN - 1] = '\0';
+    req->requested_permission = requested_perm;
+    req->request_time = time(NULL);
+
+    send_response(sock, ERR_NONE, "Access request submitted. Waiting for owner approval.");
+    printf("INFO: User '%s' requested %s access to '%s' (owner: %s).\n", 
+           user, requested_perm == PERM_READ ? "READ" : "WRITE", filename, file->owner);
+}
+
+void handle_view_requests(int sock, const char* buffer, const char* user) {
+    char filename[MAX_PATH_LEN];
+    if (sscanf(buffer, "%*s %s", filename) != 1) {
+        send_response(sock, ERR_INVALID_ARGS, "Usage: VIEWREQUESTS <filename>");
+        return;
+    }
+
+    // Get the file
+    FileInfo* file = get_file_with_cache(filename);
+    if (!file) {
+        send_response(sock, ERR_FILE_NOT_FOUND, "File not found.");
+        return;
+    }
+
+    // Check if user is the owner
+    if (strcmp(file->owner, user) != 0) {
+        send_response(sock, ERR_ACCESS_DENIED, "Only the file owner can view access requests.");
+        return;
+    }
+
+    // Build response
+    char response[MAX_MSG_LEN * 2];
+    snprintf(response, sizeof(response), "Pending access requests for '%s':\n", filename);
+    strcat(response, "-------------------------------------------\n");
+
+    if (file->request_count == 0) {
+        strcat(response, "  (no pending requests)\n");
+    } else {
+        for (int i = 0; i < file->request_count; i++) {
+            AccessRequest* req = &file->pending_requests[i];
+            char line[256];
+            char time_buf[64];
+            struct tm* tm_info = localtime(&req->request_time);
+            strftime(time_buf, sizeof(time_buf), "%Y-%m-%d %H:%M:%S", tm_info);
+            
+            snprintf(line, sizeof(line), "  %d. User: %s, Permission: %s, Time: %s\n",
+                     i + 1, req->username,
+                     req->requested_permission == PERM_READ ? "READ" : "WRITE",
+                     time_buf);
+            strcat(response, line);
+        }
+    }
+    
+    strcat(response, "-------------------------------------------\n");
+    snprintf(response + strlen(response), sizeof(response) - strlen(response), 
+             "Total: %d request(s)\n", file->request_count);
+
+    send_response(sock, ERR_NONE, response);
+    printf("INFO: Owner '%s' viewed requests for '%s' (%d pending).\n", 
+           user, filename, file->request_count);
+}
+
+void handle_approve_request(int sock, const char* buffer, const char* user) {
+    char filename[MAX_PATH_LEN], target_user[MAX_USERNAME_LEN];
+    if (sscanf(buffer, "%*s %s %s", filename, target_user) != 2) {
+        send_response(sock, ERR_INVALID_ARGS, "Usage: APPROVEREQUEST <filename> <username>");
+        return;
+    }
+
+    // Get the file
+    FileInfo* file = get_file_with_cache(filename);
+    if (!file) {
+        send_response(sock, ERR_FILE_NOT_FOUND, "File not found.");
+        return;
+    }
+
+    // Check if user is the owner
+    if (strcmp(file->owner, user) != 0) {
+        send_response(sock, ERR_ACCESS_DENIED, "Only the file owner can approve requests.");
+        return;
+    }
+
+    // Find the request
+    int request_idx = -1;
+    for (int i = 0; i < file->request_count; i++) {
+        if (strcmp(file->pending_requests[i].username, target_user) == 0) {
+            request_idx = i;
+            break;
+        }
+    }
+
+    if (request_idx == -1) {
+        send_response(sock, ERR_INVALID_ARGS, "No pending request from this user.");
+        return;
+    }
+
+    // Get the requested permission
+    AccessPermission perm = file->pending_requests[request_idx].requested_permission;
+
+    // Add to ACL
+    if (file->acl_count >= MAX_ACL_ENTRIES) {
+        send_response(sock, ERR_ACL_FULL, "Access control list is full.");
+        return;
+    }
+
+    AccessControlEntry* entry = &file->acl[file->acl_count++];
+    strncpy(entry->username, target_user, MAX_USERNAME_LEN - 1);
+    entry->username[MAX_USERNAME_LEN - 1] = '\0';
+    entry->permission = perm;
+
+    // Remove request from pending list
+    for (int i = request_idx; i < file->request_count - 1; i++) {
+        file->pending_requests[i] = file->pending_requests[i + 1];
+    }
+    file->request_count--;
+
+    char msg[512];
+    snprintf(msg, sizeof(msg), "Access request approved. User '%s' now has %s access.",
+             target_user, perm == PERM_READ ? "READ" : "WRITE");
+    send_response(sock, ERR_NONE, msg);
+    printf("INFO: Owner '%s' approved %s access for '%s' to '%s'.\n", 
+           user, perm == PERM_READ ? "READ" : "WRITE", target_user, filename);
+}
+
+void handle_deny_request(int sock, const char* buffer, const char* user) {
+    char filename[MAX_PATH_LEN], target_user[MAX_USERNAME_LEN];
+    if (sscanf(buffer, "%*s %s %s", filename, target_user) != 2) {
+        send_response(sock, ERR_INVALID_ARGS, "Usage: DENYREQUEST <filename> <username>");
+        return;
+    }
+
+    // Get the file
+    FileInfo* file = get_file_with_cache(filename);
+    if (!file) {
+        send_response(sock, ERR_FILE_NOT_FOUND, "File not found.");
+        return;
+    }
+
+    // Check if user is the owner
+    if (strcmp(file->owner, user) != 0) {
+        send_response(sock, ERR_ACCESS_DENIED, "Only the file owner can deny requests.");
+        return;
+    }
+
+    // Find the request
+    int request_idx = -1;
+    for (int i = 0; i < file->request_count; i++) {
+        if (strcmp(file->pending_requests[i].username, target_user) == 0) {
+            request_idx = i;
+            break;
+        }
+    }
+
+    if (request_idx == -1) {
+        send_response(sock, ERR_INVALID_ARGS, "No pending request from this user.");
+        return;
+    }
+
+    // Remove request from pending list
+    for (int i = request_idx; i < file->request_count - 1; i++) {
+        file->pending_requests[i] = file->pending_requests[i + 1];
+    }
+    file->request_count--;
+
+    char msg[512];
+    snprintf(msg, sizeof(msg), "Access request from '%s' denied and removed.", target_user);
+    send_response(sock, ERR_NONE, msg);
+    printf("INFO: Owner '%s' denied access request from '%s' for '%s'.\n", 
+           user, target_user, filename);
+}
+
+// --- Checkpoint Handlers ---
+
+void handle_checkpoint(int sock, const char* buffer, const char* user) {
+    char filename[MAX_PATH_LEN], tag[MAX_CHECKPOINT_TAG_LEN];
+    if (sscanf(buffer, "%*s %s %s", filename, tag) != 2) {
+        send_response(sock, ERR_INVALID_ARGS, "Usage: CHECKPOINT <filename> <tag>");
+        return;
+    }
+
+    FileInfo* file = get_file_with_cache(filename);
+    if (!file) {
+        send_response(sock, ERR_FILE_NOT_FOUND, "File not found.");
+        return;
+    }
+
+    // Only owner or users with write permission can create checkpoints
+    if (get_permission(file, user) < PERM_WRITE) {
+        send_response(sock, ERR_ACCESS_DENIED, "Write permission required to create checkpoints.");
+        return;
+    }
+
+    // Check if checkpoint limit reached
+    if (file->checkpoint_count >= MAX_CHECKPOINTS) {
+        send_response(sock, ERR_INTERNAL_SERVER_ERROR, "Maximum checkpoint limit reached. Delete old checkpoints first.");
+        return;
+    }
+
+    // Check if tag already exists
+    for (int i = 0; i < file->checkpoint_count; i++) {
+        if (strcmp(file->checkpoints[i].tag, tag) == 0) {
+            send_response(sock, ERR_FILE_EXISTS, "Checkpoint with this tag already exists.");
+            return;
+        }
+    }
+
+    // Get storage server
+    StorageServerInfo* target_ss = hm_get(ss_map, file->ss_key);
+    if (!target_ss) {
+        send_response(sock, ERR_SS_UNAVAILABLE, "Storage server for file is offline.");
+        return;
+    }
+
+    // Send checkpoint request to SS
+    char req_msg[MAX_MSG_LEN];
+    snprintf(req_msg, sizeof(req_msg), "%s %s %s", REQ_CHECKPOINT, filename, tag);
+    if (send(target_ss->nm_socket_fd, req_msg, strlen(req_msg), 0) < 0) {
+        perror("Send checkpoint request to SS failed");
+        send_response(sock, ERR_INTERNAL_SERVER_ERROR, "Failed to communicate with storage server.");
+        return;
+    }
+
+    // Wait for SS confirmation
+    char ss_resp[MAX_MSG_LEN];
+    int read_size = recv(target_ss->nm_socket_fd, ss_resp, sizeof(ss_resp) - 1, 0);
+    if (read_size <= 0) {
+        send_response(sock, ERR_INTERNAL_SERVER_ERROR, "No response from storage server.");
+        return;
+    }
+    ss_resp[read_size] = '\0';
+
+    char ss_resp_cmd[32];
+    sscanf(ss_resp, "%s", ss_resp_cmd);
+
+    if (strcmp(ss_resp_cmd, RESP_SUCCESS) == 0) {
+        // Add checkpoint to metadata
+        strncpy(file->checkpoints[file->checkpoint_count].tag, tag, MAX_CHECKPOINT_TAG_LEN - 1);
+        file->checkpoints[file->checkpoint_count].tag[MAX_CHECKPOINT_TAG_LEN - 1] = '\0';
+        file->checkpoints[file->checkpoint_count].created_at = time(NULL);
+        strncpy(file->checkpoints[file->checkpoint_count].created_by, user, MAX_USERNAME_LEN - 1);
+        file->checkpoints[file->checkpoint_count].created_by[MAX_USERNAME_LEN - 1] = '\0';
+        file->checkpoint_count++;
+
+        send_response(sock, ERR_NONE, "Checkpoint created successfully!");
+        printf("INFO: Checkpoint '%s' created for file '%s' by '%s'.\n", tag, filename, user);
+    } else {
+        send_response(sock, ERR_INTERNAL_SERVER_ERROR, "Storage server failed to create checkpoint.");
+        printf("WARN: SS failed to create checkpoint '%s' for '%s'.\n", tag, filename);
+    }
+}
+
+void handle_view_checkpoint(int sock, const char* buffer, const char* user) {
+    char filename[MAX_PATH_LEN], tag[MAX_CHECKPOINT_TAG_LEN];
+    if (sscanf(buffer, "%*s %s %s", filename, tag) != 2) {
+        send_response(sock, ERR_INVALID_ARGS, "Usage: VIEWCHECKPOINT <filename> <tag>");
+        return;
+    }
+
+    FileInfo* file = get_file_with_cache(filename);
+    if (!file) {
+        send_response(sock, ERR_FILE_NOT_FOUND, "File not found.");
+        return;
+    }
+
+    // Check read permission
+    if (get_permission(file, user) < PERM_READ) {
+        send_response(sock, ERR_ACCESS_DENIED, "Read permission required to view checkpoints.");
+        return;
+    }
+
+    // Check if checkpoint exists
+    int checkpoint_exists = 0;
+    for (int i = 0; i < file->checkpoint_count; i++) {
+        if (strcmp(file->checkpoints[i].tag, tag) == 0) {
+            checkpoint_exists = 1;
+            break;
+        }
+    }
+
+    if (!checkpoint_exists) {
+        send_response(sock, ERR_FILE_NOT_FOUND, "Checkpoint with this tag not found.");
+        return;
+    }
+
+    // Get storage server
+    StorageServerInfo* target_ss = hm_get(ss_map, file->ss_key);
+    if (!target_ss) {
+        send_response(sock, ERR_SS_UNAVAILABLE, "Storage server for file is offline.");
+        return;
+    }
+
+    // Send view checkpoint request to SS
+    char req_msg[MAX_MSG_LEN];
+    snprintf(req_msg, sizeof(req_msg), "%s %s %s", REQ_VIEWCHECKPOINT, filename, tag);
+    if (send(target_ss->nm_socket_fd, req_msg, strlen(req_msg), 0) < 0) {
+        perror("Send view checkpoint request to SS failed");
+        send_response(sock, ERR_INTERNAL_SERVER_ERROR, "Failed to communicate with storage server.");
+        return;
+    }
+
+    // Wait for SS response with content
+    char ss_resp[MAX_MSG_LEN * 2];
+    int read_size = recv(target_ss->nm_socket_fd, ss_resp, sizeof(ss_resp) - 1, 0);
+    if (read_size <= 0) {
+        send_response(sock, ERR_INTERNAL_SERVER_ERROR, "No response from storage server.");
+        return;
+    }
+    ss_resp[read_size] = '\0';
+
+    // Forward the response to client (includes SUCCESS header and content)
+    send(sock, ss_resp, strlen(ss_resp), 0);
+    printf("INFO: User '%s' viewed checkpoint '%s' of file '%s'.\n", user, tag, filename);
+}
+
+void handle_revert(int sock, const char* buffer, const char* user) {
+    char filename[MAX_PATH_LEN], tag[MAX_CHECKPOINT_TAG_LEN];
+    if (sscanf(buffer, "%*s %s %s", filename, tag) != 2) {
+        send_response(sock, ERR_INVALID_ARGS, "Usage: REVERT <filename> <tag>");
+        return;
+    }
+
+    FileInfo* file = get_file_with_cache(filename);
+    if (!file) {
+        send_response(sock, ERR_FILE_NOT_FOUND, "File not found.");
+        return;
+    }
+
+    // Need write permission to revert
+    if (get_permission(file, user) < PERM_WRITE) {
+        send_response(sock, ERR_ACCESS_DENIED, "Write permission required to revert file.");
+        return;
+    }
+
+    // Check if checkpoint exists
+    int checkpoint_exists = 0;
+    for (int i = 0; i < file->checkpoint_count; i++) {
+        if (strcmp(file->checkpoints[i].tag, tag) == 0) {
+            checkpoint_exists = 1;
+            break;
+        }
+    }
+
+    if (!checkpoint_exists) {
+        send_response(sock, ERR_FILE_NOT_FOUND, "Checkpoint with this tag not found.");
+        return;
+    }
+
+    // Get storage server
+    StorageServerInfo* target_ss = hm_get(ss_map, file->ss_key);
+    if (!target_ss) {
+        send_response(sock, ERR_SS_UNAVAILABLE, "Storage server for file is offline.");
+        return;
+    }
+
+    // Send revert request to SS
+    char req_msg[MAX_MSG_LEN];
+    snprintf(req_msg, sizeof(req_msg), "%s %s %s", REQ_REVERT, filename, tag);
+    if (send(target_ss->nm_socket_fd, req_msg, strlen(req_msg), 0) < 0) {
+        perror("Send revert request to SS failed");
+        send_response(sock, ERR_INTERNAL_SERVER_ERROR, "Failed to communicate with storage server.");
+        return;
+    }
+
+    // Wait for SS confirmation
+    char ss_resp[MAX_MSG_LEN];
+    int read_size = recv(target_ss->nm_socket_fd, ss_resp, sizeof(ss_resp) - 1, 0);
+    if (read_size <= 0) {
+        send_response(sock, ERR_INTERNAL_SERVER_ERROR, "No response from storage server.");
+        return;
+    }
+    ss_resp[read_size] = '\0';
+
+    char ss_resp_cmd[32];
+    sscanf(ss_resp, "%s", ss_resp_cmd);
+
+    if (strcmp(ss_resp_cmd, RESP_SUCCESS) == 0) {
+        file->modified_at = time(NULL);
+        cache_invalidate(filename);  // Invalidate cache since content changed
+        
+        send_response(sock, ERR_NONE, "File reverted to checkpoint successfully!");
+        printf("INFO: File '%s' reverted to checkpoint '%s' by '%s'.\n", filename, tag, user);
+    } else {
+        send_response(sock, ERR_INTERNAL_SERVER_ERROR, "Storage server failed to revert file.");
+        printf("WARN: SS failed to revert file '%s' to checkpoint '%s'.\n", filename, tag);
+    }
+}
+
+void handle_list_checkpoints(int sock, const char* buffer, const char* user) {
+    char filename[MAX_PATH_LEN];
+    if (sscanf(buffer, "%*s %s", filename) != 1) {
+        send_response(sock, ERR_INVALID_ARGS, "Usage: LISTCHECKPOINTS <filename>");
+        return;
+    }
+
+    FileInfo* file = get_file_with_cache(filename);
+    if (!file) {
+        send_response(sock, ERR_FILE_NOT_FOUND, "File not found.");
+        return;
+    }
+
+    // Check read permission
+    if (get_permission(file, user) < PERM_READ) {
+        send_response(sock, ERR_ACCESS_DENIED, "Read permission required to list checkpoints.");
+        return;
+    }
+
+    // Build checkpoint list
+    char response[MAX_MSG_LEN * 2];
+    snprintf(response, sizeof(response), "Checkpoints for '%s':\n", filename);
+    strcat(response, "-------------------------------------------\n");
+
+    if (file->checkpoint_count == 0) {
+        strcat(response, "  (no checkpoints)\n");
+    } else {
+        for (int i = 0; i < file->checkpoint_count; i++) {
+            char checkpoint_line[256];
+            char time_str[64];
+            strftime(time_str, sizeof(time_str), "%Y-%m-%d %H:%M:%S", 
+                    localtime(&file->checkpoints[i].created_at));
+            
+            snprintf(checkpoint_line, sizeof(checkpoint_line), 
+                    "  [%d] %s (created by %s on %s)\n",
+                    i + 1, file->checkpoints[i].tag, 
+                    file->checkpoints[i].created_by, time_str);
+            
+            if (strlen(response) + strlen(checkpoint_line) < sizeof(response) - 100) {
+                strcat(response, checkpoint_line);
+            }
+        }
+    }
+    
+    strcat(response, "-------------------------------------------\n");
+    char count_msg[64];
+    snprintf(count_msg, sizeof(count_msg), "Total: %d checkpoint(s)\n", file->checkpoint_count);
+    strcat(response, count_msg);
+
+    send_response(sock, ERR_NONE, response);
+    printf("INFO: User '%s' listed checkpoints for file '%s'.\n", user, filename);
 }

@@ -5,7 +5,7 @@ CFLAGS = -Wall -g
 LDFLAGS = -pthread
 
 # Name Server files
-NM_SRC = name_server/name_server.c name_server/ns_utils.c
+NM_SRC = name_server/name_server.c name_server/ns_utils.c common/common_utils.c
 NM_EXEC = name_server/name_server
 
 # Storage Server files
