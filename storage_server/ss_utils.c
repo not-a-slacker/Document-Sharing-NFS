@@ -177,20 +177,41 @@ void handle_client_write(int client_sock, const char* filename, int sentence_num
     }
     // --- END: UNDO FEATURE ---
 
-    // --- CORRECTED LOGIC FOR EMPTY FILES ---
-    // Check if we need to create the first sentence
-    if (sentence_num == 0 && file->content->sentence_count == 0) {
-        printf("LOG: Creating first sentence for empty file '%s'.\n", filename);
-        SentenceNode* new_sentence = create_sentence_node();
-        if (!new_sentence) {
-            send(client_sock, "FAILURE 10 Internal server error: could not create sentence.\n", 63, 0);
-            return;
+    // --- CORRECTED LOGIC FOR NEW SENTENCES ---
+    // Auto-create a sentence when:
+    // 1. Writing to empty file (sentence 0, sentence_count == 0)
+    // 2. Writing to sentence_count when previous sentence ends with delimiter
+    if (sentence_num == file->content->sentence_count) {
+        if (file->content->sentence_count == 0) {
+            // Empty file - create first sentence
+            printf("LOG: Creating first sentence for empty file '%s'.\n", filename);
+            SentenceNode* new_sentence = create_sentence_node();
+            if (!new_sentence) {
+                send(client_sock, "FAILURE 10 Internal server error: could not create sentence.\n", 63, 0);
+                return;
+            }
+            add_sentence_to_file(file->content, new_sentence);
+        } else {
+            // Check if previous sentence ends with a delimiter
+            SentenceNode* prev_sentence = get_sentence_at_index(file->content, file->content->sentence_count - 1);
+            if (prev_sentence && prev_sentence->tail_word) {
+                char* last_word = prev_sentence->tail_word->word;
+                if (strlen(last_word) == 1 && is_sentence_delimiter(last_word[0])) {
+                    // Previous sentence ends with delimiter - create new sentence
+                    printf("LOG: Creating new sentence %d after delimiter in file '%s'.\n", sentence_num, filename);
+                    SentenceNode* new_sentence = create_sentence_node();
+                    if (!new_sentence) {
+                        send(client_sock, "FAILURE 10 Internal server error: could not create sentence.\n", 63, 0);
+                        return;
+                    }
+                    add_sentence_to_file(file->content, new_sentence);
+                }
+            }
         }
-        add_sentence_to_file(file->content, new_sentence);
     }
     // --- END OF CORRECTED LOGIC ---
 
-    // Validate sentence index AFTER potentially creating first sentence
+    // Validate sentence index AFTER potentially creating sentence
     SentenceNode* target_sentence = get_sentence_at_index(file->content, sentence_num);
     if (!target_sentence) {
         char err_msg[100];
@@ -243,10 +264,8 @@ void handle_client_write(int client_sock, const char* filename, int sentence_num
     send(client_sock, "SUCCESS Sentence locked. Ready for word updates.\n", 50, 0);
     printf("[SERVER DEBUG] Sent lock confirmation.\n");
 
-    // --- ROBUST WRITE LOGIC ---
+    // --- NEW ROBUST WRITE LOGIC WITH SENTENCE SPLITTING ---
 
-    // Track if any NEW sentence delimiters were added during this WRITE session
-    int new_delimiters_added = 0;
     int write_aborted = 0;
     
     // Loop to receive word updates until "ETIRW"
@@ -275,92 +294,156 @@ void handle_client_write(int client_sock, const char* filename, int sentence_num
             continue;
         }
 
-        // Check if we're inserting at/after a word that has a sentence delimiter
-        // If so, we need to handle it specially
-        char saved_delimiter = '\0';
-        WordNode* delimiter_word = NULL;
-        int insert_before_delimiter = 0;
+        // Calculate the valid word count (excluding delimiter-only nodes)
+        int valid_word_count = count_non_delimiter_words(working_sentence);
         
-        // If inserting at position that equals word_count, check if last word has delimiter
-        if (word_index == working_sentence->word_count && working_sentence->word_count > 0) {
-            WordNode* last_word = get_word_at_index(working_sentence, working_sentence->word_count - 1);
-            if (last_word && strlen(last_word->word) > 0) {
-                char last_char = last_word->word[strlen(last_word->word) - 1];
-                if (is_sentence_delimiter(last_char)) {
-                    // We're trying to insert after a word with delimiter
-                    // Remove the delimiter from the last word, insert new words after it,
-                    // then add delimiter to the last inserted word
-                    saved_delimiter = last_char;
-                    delimiter_word = last_word;
-                    insert_before_delimiter = 1;
-                    // Remove delimiter temporarily
-                    last_word->word[strlen(last_word->word) - 1] = '\0';
-                    // If word is now empty, delete it
-                    if (strlen(last_word->word) == 0) {
-                        delete_word_from_sentence(working_sentence, working_sentence->word_count - 1);
-                        delimiter_word = NULL;
-                        word_index = working_sentence->word_count; // word_index stays the same (now pointing after deletion)
-                    }
-                    // else: word_index stays as word_count, which now correctly points AFTER the delimiter-less word
-                }
-            }
-        }
-
-        // Basic validation (after adjustment)
-        if (word_index < 0 || word_index > working_sentence->word_count) {
+        // Basic validation using non-delimiter word count
+        if (word_index < 0 || word_index > valid_word_count) {
              send(client_sock, "FAILURE Word index out of range.\n", 33, 0);
-             // Restore delimiter if needed
-             if (insert_before_delimiter && delimiter_word) {
-                 size_t len = strlen(delimiter_word->word);
-                 delimiter_word->word[len] = saved_delimiter;
-                 delimiter_word->word[len + 1] = '\0';
-             }
              continue;
         }
 
-        // Tokenize the multi-word input and insert each word
-        char* saveptr;
-        char* new_word = strtok_r(word_content, " ", &saveptr);
-        WordNode* last_inserted_word = NULL;
+        // Map word_index to actual node index (skip delimiter nodes)
+        int actual_index = 0;
+        int non_delim_count = 0;
+        WordNode* current = working_sentence->head_word;
         
-        while (new_word != NULL) {
-            // Check if this new word contains a sentence delimiter
-            if (strlen(new_word) > 0) {
-                char last_char = new_word[strlen(new_word) - 1];
-                if (is_sentence_delimiter(last_char)) {
-                    new_delimiters_added = 1;
+        while (current && non_delim_count < word_index) {
+            if (strlen(current->word) == 1 && is_sentence_delimiter(current->word[0])) {
+                actual_index++; // Skip delimiter node
+            } else {
+                non_delim_count++;
+                actual_index++;
+            }
+            current = current->next;
+        }
+        
+        // Skip any delimiter nodes at insertion point
+        while (current && strlen(current->word) == 1 && is_sentence_delimiter(current->word[0])) {
+            actual_index++;
+            current = current->next;
+        }
+
+        // Parse input: handle multiple spaces and split delimiters
+        const char* ptr = word_content;
+        int space_count = 0;
+        char word_buf[MAX_WORD_LEN];
+        int word_buf_idx = 0;
+        
+        while (*ptr != '\0') {
+            if (*ptr == ' ') {
+                if (word_buf_idx > 0) {
+                    // Save accumulated word
+                    word_buf[word_buf_idx] = '\0';
+                    
+                    // Check if word contains delimiter
+                    int len = strlen(word_buf);
+                    int has_delimiter = 0;
+                    for (int i = 0; i < len; i++) {
+                        if (is_sentence_delimiter(word_buf[i])) {
+                            has_delimiter = 1;
+                            break;
+                        }
+                    }
+                    
+                    if (has_delimiter) {
+                        // Split word and delimiters
+                        for (int i = 0; i < len; i++) {
+                            if (is_sentence_delimiter(word_buf[i])) {
+                                // Save accumulated chars as word
+                                if (i > 0) {
+                                    char word_part[MAX_WORD_LEN];
+                                    strncpy(word_part, word_buf, i);
+                                    word_part[i] = '\0';
+                                    insert_word_into_sentence(working_sentence, actual_index, word_part);
+                                    actual_index++;
+                                }
+                                // Save delimiter as separate node
+                                char delim[2] = {word_buf[i], '\0'};
+                                insert_word_into_sentence(working_sentence, actual_index, delim);
+                                actual_index++;
+                                // Move remaining part to start of buffer
+                                memmove(word_buf, word_buf + i + 1, len - i);
+                                len = len - i - 1;
+                                i = -1; // Reset to check from start
+                            }
+                        }
+                        // Save any remaining part
+                        if (strlen(word_buf) > 0) {
+                            insert_word_into_sentence(working_sentence, actual_index, word_buf);
+                            actual_index++;
+                        }
+                    } else {
+                        // Regular word without delimiter
+                        insert_word_into_sentence(working_sentence, actual_index, word_buf);
+                        actual_index++;
+                    }
+                    
+                    word_buf_idx = 0;
+                    space_count = 1;
+                } else {
+                    space_count++;
+                }
+                ptr++;
+            } else {
+                // Set trailing spaces for previous word
+                if (word_buf_idx == 0 && actual_index > 0 && space_count > 0) {
+                    WordNode* prev_word = get_word_at_index(working_sentence, actual_index - 1);
+                    if (prev_word) {
+                        prev_word->trailing_spaces = space_count;
+                    }
+                    space_count = 0;
+                }
+                
+                // Accumulate character
+                if (word_buf_idx < MAX_WORD_LEN - 1) {
+                    word_buf[word_buf_idx++] = *ptr;
+                }
+                ptr++;
+            }
+        }
+        
+        // Handle final word
+        if (word_buf_idx > 0) {
+            word_buf[word_buf_idx] = '\0';
+            
+            // Check for delimiters
+            int len = strlen(word_buf);
+            int has_delimiter = 0;
+            for (int i = 0; i < len; i++) {
+                if (is_sentence_delimiter(word_buf[i])) {
+                    has_delimiter = 1;
+                    break;
                 }
             }
             
-            insert_word_into_sentence(working_sentence, word_index, new_word);
-            last_inserted_word = get_word_at_index(working_sentence, word_index);
-            word_index++; // Increment index for the next word in the same input line
-            new_word = strtok_r(NULL, " ", &saveptr);
-        }
-        
-        // If we removed a delimiter earlier and didn't add new ones, restore it to the last inserted word
-        if (insert_before_delimiter && saved_delimiter && !new_delimiters_added && last_inserted_word) {
-            size_t len = strlen(last_inserted_word->word);
-            if (len < MAX_WORD_LEN - 1) {
-                last_inserted_word->word[len] = saved_delimiter;
-                last_inserted_word->word[len + 1] = '\0';
-            }
-            // If we had deleted the delimiter word entirely and the delimiter wasn't on the original word,
-            // we've now attached it to the last inserted word
-            if (!delimiter_word) {
-                // All good, delimiter is on last_inserted_word
+            if (has_delimiter) {
+                // Split word and delimiters
+                for (int i = 0; i < len; i++) {
+                    if (is_sentence_delimiter(word_buf[i])) {
+                        if (i > 0) {
+                            char word_part[MAX_WORD_LEN];
+                            strncpy(word_part, word_buf, i);
+                            word_part[i] = '\0';
+                            insert_word_into_sentence(working_sentence, actual_index, word_part);
+                            actual_index++;
+                        }
+                        char delim[2] = {word_buf[i], '\0'};
+                        insert_word_into_sentence(working_sentence, actual_index, delim);
+                        actual_index++;
+                        memmove(word_buf, word_buf + i + 1, len - i);
+                        len = len - i - 1;
+                        i = -1;
+                    }
+                }
+                if (strlen(word_buf) > 0) {
+                    insert_word_into_sentence(working_sentence, actual_index, word_buf);
+                    actual_index++;
+                }
             } else {
-                // delimiter_word still exists but without delimiter - that's fine too
+                insert_word_into_sentence(working_sentence, actual_index, word_buf);
+                actual_index++;
             }
-        } else if (insert_before_delimiter && saved_delimiter && delimiter_word) {
-            // We added new delimiters, so restore the original delimiter to its word
-            size_t len = strlen(delimiter_word->word);
-            delimiter_word->word[len] = saved_delimiter;
-            delimiter_word->word[len + 1] = '\0';
-        } else if (insert_before_delimiter && saved_delimiter && !delimiter_word) {
-            // We deleted the delimiter word and added new delimiters - need to add it back at the end
-            char delim_str[2] = {saved_delimiter, '\0'};
-            add_word_to_sentence(working_sentence, delim_str);
         }
         
         printf("[SERVER DEBUG] Sending ACK...\n");
@@ -378,21 +461,30 @@ void handle_client_write(int client_sock, const char* filename, int sentence_num
         return;
     }
 
-    // --- RE-PARSE THE MODIFIED SENTENCE (ONLY IF NEW DELIMITERS WERE ADDED) ---
-    // Only re-parse if the user inserted new sentence delimiters.
-    // This prevents breaking existing delimiters in the sentence.
+    // --- SPLIT SENTENCE AT DELIMITERS ---
+    // Check if sentence contains any delimiter nodes and split accordingly
+    FileContent* target_content = working_copy ? working_copy : file->content;
+    SentenceNode* sentence_to_process = working_copy ? working_sentence : target_sentence;
     
-    if (new_delimiters_added) {
-        // Determine which content to work with
-        FileContent* target_content = working_copy ? working_copy : file->content;
-        SentenceNode* sentence_to_reparse = working_copy ? working_sentence : target_sentence;
-        
-        char* modified_sentence_str = sentence_to_string(sentence_to_reparse);
+    // Find delimiter nodes and split
+    WordNode* curr = sentence_to_process->head_word;
+    int has_delimiters = 0;
+    while (curr) {
+        if (strlen(curr->word) == 1 && is_sentence_delimiter(curr->word[0])) {
+            has_delimiters = 1;
+            break;
+        }
+        curr = curr->next;
+    }
+    
+    if (has_delimiters) {
+        // Convert sentence to string and re-parse to split by delimiters
+        char* modified_sentence_str = sentence_to_string(sentence_to_process);
         FileContent* reparsed_content = parse_string_to_file_content(modified_sentence_str);
         free(modified_sentence_str);
 
         if (reparsed_content && reparsed_content->head_sentence) {
-            // Unlink the sentence from target content
+            // Unlink the original sentence
             SentenceNode* old_sentence = unlink_sentence_from_file(target_content, sentence_num);
 
             // Now, insert the newly parsed sentences back into the target content

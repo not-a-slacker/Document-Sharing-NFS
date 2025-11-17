@@ -16,6 +16,7 @@ WordNode* create_word_node(const char* word) {
     }
     strncpy(newNode->word, word, MAX_WORD_LEN - 1);
     newNode->word[MAX_WORD_LEN - 1] = '\0';
+    newNode->trailing_spaces = 1; // Default: single space after word
     newNode->next = NULL;
     return newNode;
 }
@@ -153,16 +154,18 @@ void replace_word_in_sentence(SentenceNode* sentence, int index, const char* new
 char* sentence_to_string(SentenceNode* sentence) {
     if (!sentence) return strdup(""); // Return empty string if sentence is null
 
-    // Estimate initial buffer size (sum of word lengths + spaces + delimiter)
+    // Estimate initial buffer size (sum of word lengths + spaces)
     size_t buffer_size = 0;
     WordNode* current_word = sentence->head_word;
     while (current_word) {
-        buffer_size += strlen(current_word->word) + 1; // +1 for space
+        buffer_size += strlen(current_word->word);
+        if (current_word->next) {
+            buffer_size += current_word->trailing_spaces; // Add actual trailing spaces
+        }
         current_word = current_word->next;
     }
-    if (buffer_size > 0) buffer_size--; // Remove last extra space
 
-    char* result = (char*)malloc(buffer_size + 2); // +1 for delimiter, +1 for null terminator
+    char* result = (char*)malloc(buffer_size + 1); // +1 for null terminator
     if (!result) {
         perror("Failed to allocate sentence string");
         return strdup("");
@@ -173,16 +176,13 @@ char* sentence_to_string(SentenceNode* sentence) {
     while (current_word) {
         strcat(result, current_word->word);
         if (current_word->next) {
-            strcat(result, " ");
+            // Add the exact number of spaces
+            for (int i = 0; i < current_word->trailing_spaces; i++) {
+                strcat(result, " ");
+            }
         }
         current_word = current_word->next;
     }
-    // Add a period if the sentence doesn't end with one (for consistency when reconstructing)
-    // This logic might need refinement based on exact "sentence" definition.
-    // For now, let's assume the parsing logic ensures delimiters are part of words.
-    // The problem states: "A sentence is defined as a sequence of words ending with a period (.), exclamation mark (!), or question mark (?)".
-    // This means the delimiter is the *last character* of the *last word*.
-    // So, we don't need to add one here if the parsing is correct.
     return result;
 }
 
@@ -332,13 +332,13 @@ char* file_content_to_string(FileContent* file_content) {
         WordNode* current_word = current_sentence->head_word;
         while (current_word) {
             total_len += strlen(current_word->word);
-            if (current_word->next) { // Space between words
-                total_len++;
+            if (current_word->next) {
+                total_len += current_word->trailing_spaces;
             }
             current_word = current_word->next;
         }
-        if (current_sentence->next) { // Newline between sentences
-            total_len++;
+        if (current_sentence->next) {
+            total_len++; // Space between sentences
         }
         current_sentence = current_sentence->next;
     }
@@ -354,11 +354,11 @@ char* file_content_to_string(FileContent* file_content) {
     while (current_sentence) {
         char* sentence_str = sentence_to_string(current_sentence);
         strcat(result, sentence_str);
-        free(sentence_str); // Free the temporary string
+        free(sentence_str);
 
         if (current_sentence->next) {
-        strcat(result, " "); // Add a space between sentences
-}
+            strcat(result, " "); // Single space between sentences
+        }
         current_sentence = current_sentence->next;
     }
     return result;
@@ -454,6 +454,28 @@ int is_sentence_delimiter(char c) {
     return (c == '.' || c == '!' || c == '?');
 }
 
+// Helper to count non-delimiter words in a sentence (for WRITE validation)
+// Excludes word nodes that contain only a single delimiter character
+int count_non_delimiter_words(SentenceNode* sentence) {
+    if (!sentence) return 0;
+    
+    int count = 0;
+    WordNode* current = sentence->head_word;
+    
+    while (current) {
+        // Check if this word node is ONLY a delimiter (single character that is a delimiter)
+        if (strlen(current->word) == 1 && is_sentence_delimiter(current->word[0])) {
+            // This is a delimiter-only node, don't count it
+        } else {
+            // This is a regular word (possibly with delimiter attached), count it
+            count++;
+        }
+        current = current->next;
+    }
+    
+    return count;
+}
+
 FileContent* parse_string_to_file_content(const char* raw_content) {
     FileContent* file_content = create_file_content();
     if (!file_content) return NULL;
@@ -462,58 +484,142 @@ FileContent* parse_string_to_file_content(const char* raw_content) {
         return file_content; // Return empty content
     }
 
-    char* content_copy = strdup(raw_content);
-    if (!content_copy) {
-        perror("Failed to duplicate content for parsing");
-        free_file_content(file_content);
-        return NULL;
-    }
-
     SentenceNode* current_sentence = create_sentence_node();
     if (!current_sentence) {
-        free(content_copy);
         free_file_content(file_content);
         return NULL;
     }
 
-    char* word_saveptr;
-    char* word_token = strtok_r(content_copy, " \n\t", &word_saveptr);
-    int last_token_ended_sentence = 0; // <-- NEW FLAG
-
-    while (word_token != NULL) {
-        last_token_ended_sentence = 0; // Reset flag for each new token
-        if (strlen(word_token) > 0) {
-            add_word_to_sentence(current_sentence, word_token);
-
-            char last_char = word_token[strlen(word_token) - 1];
-            if (is_sentence_delimiter(last_char)) {
+    const char* ptr = raw_content;
+    char word_buffer[MAX_WORD_LEN];
+    int word_idx = 0;
+    int space_count = 0;
+    int last_was_delimiter = 0; // Track if last action was adding a delimiter
+    
+    while (*ptr != '\0') {
+        if (*ptr == ' ' || *ptr == '\n' || *ptr == '\t') {
+            // Whitespace character
+            if (word_idx > 0) {
+                // We have a word to save
+                word_buffer[word_idx] = '\0';
+                
+                // Check if word ends with delimiter - if so, split it
+                int word_len = strlen(word_buffer);
+                if (word_len > 0 && is_sentence_delimiter(word_buffer[word_len - 1])) {
+                    // Split: word without delimiter + delimiter as separate node
+                    if (word_len > 1) {
+                        char word_part[MAX_WORD_LEN];
+                        strncpy(word_part, word_buffer, word_len - 1);
+                        word_part[word_len - 1] = '\0';
+                        add_word_to_sentence(current_sentence, word_part);
+                        if (current_sentence->tail_word) {
+                            current_sentence->tail_word->trailing_spaces = 1;
+                        }
+                    }
+                    // Add delimiter as separate node
+                    char delim[2] = {word_buffer[word_len - 1], '\0'};
+                    add_word_to_sentence(current_sentence, delim);
+                    
+                    // End current sentence and start new one
+                    add_sentence_to_file(file_content, current_sentence);
+                    current_sentence = create_sentence_node();
+                    if (!current_sentence) {
+                        free_file_content(file_content);
+                        return NULL;
+                    }
+                    last_was_delimiter = 1; // Mark that we just ended with delimiter
+                } else {
+                    // Regular word
+                    add_word_to_sentence(current_sentence, word_buffer);
+                    last_was_delimiter = 0; // Reset flag
+                }
+                
+                word_idx = 0;
+                space_count = 1; // Count this space
+            } else if (current_sentence->tail_word) {
+                // Additional space after previous word
+                space_count++;
+            }
+            ptr++;
+        } else {
+            // Non-whitespace character
+            if (word_idx == 0 && current_sentence->tail_word && space_count > 0) {
+                // Set trailing spaces for previous word
+                current_sentence->tail_word->trailing_spaces = space_count;
+                space_count = 0;
+            }
+            
+            // Check if this is a standalone delimiter
+            if (is_sentence_delimiter(*ptr)) {
+                // Save current word if any
+                if (word_idx > 0) {
+                    word_buffer[word_idx] = '\0';
+                    add_word_to_sentence(current_sentence, word_buffer);
+                    if (current_sentence->tail_word) {
+                        current_sentence->tail_word->trailing_spaces = 1;
+                    }
+                    word_idx = 0;
+                }
+                
+                // Add delimiter as separate node
+                char delim[2] = {*ptr, '\0'};
+                add_word_to_sentence(current_sentence, delim);
+                
+                // End current sentence
                 add_sentence_to_file(file_content, current_sentence);
                 current_sentence = create_sentence_node();
                 if (!current_sentence) {
-                    free(content_copy);
                     free_file_content(file_content);
                     return NULL;
                 }
-                last_token_ended_sentence = 1; // <-- SET FLAG
+                last_was_delimiter = 1; // Mark that we just ended with delimiter
+                ptr++;
+            } else {
+                // Regular character - add to word buffer
+                if (word_idx < MAX_WORD_LEN - 1) {
+                    word_buffer[word_idx++] = *ptr;
+                }
+                last_was_delimiter = 0; // Reset flag when starting new word
+                ptr++;
             }
         }
-        word_token = strtok_r(NULL, " \n\t", &word_saveptr);
     }
-
-    // --- NEW, CORRECTED FINAL LOGIC ---
-    // If the last token we saw ended a sentence, then the current_sentence is a valid,
-    // new (but empty) sentence that we must keep.
-    // Also, keep the current_sentence if it has content (for files that don't end with a delimiter).
-    if (last_token_ended_sentence || current_sentence->head_word != NULL) {
+    
+    // Handle final word
+    if (word_idx > 0) {
+        word_buffer[word_idx] = '\0';
+        
+        // Check if word ends with delimiter
+        int word_len = strlen(word_buffer);
+        if (word_len > 0 && is_sentence_delimiter(word_buffer[word_len - 1])) {
+            if (word_len > 1) {
+                char word_part[MAX_WORD_LEN];
+                strncpy(word_part, word_buffer, word_len - 1);
+                word_part[word_len - 1] = '\0';
+                add_word_to_sentence(current_sentence, word_part);
+                if (current_sentence->tail_word) {
+                    current_sentence->tail_word->trailing_spaces = 1;
+                }
+            }
+            char delim[2] = {word_buffer[word_len - 1], '\0'};
+            add_word_to_sentence(current_sentence, delim);
+            add_sentence_to_file(file_content, current_sentence);
+            current_sentence = create_sentence_node();
+            last_was_delimiter = 1; // Mark that we ended with delimiter
+        } else {
+            add_word_to_sentence(current_sentence, word_buffer);
+        }
+    }
+    
+    // Add final sentence if it has content OR if last action was adding a delimiter
+    // (In the latter case, we need an empty sentence after the delimiter)
+    if (current_sentence && (current_sentence->head_word != NULL || last_was_delimiter)) {
         add_sentence_to_file(file_content, current_sentence);
-    } else {
-        // Otherwise, the original string was empty or only whitespace. Free the unused node.
+    } else if (current_sentence) {
         pthread_mutex_destroy(&current_sentence->lock);
         free(current_sentence);
     }
-    // --- END OF NEW LOGIC ---
 
-    free(content_copy);
     return file_content;
 }
 

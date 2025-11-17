@@ -40,6 +40,9 @@ FileContent* parse_string_to_file_content(const char* raw_content);
 // Helper to check if a character is a sentence delimiter (ADD THIS LINE)
 int is_sentence_delimiter(char c);
 
+// Helper to count non-delimiter words in a sentence (for WRITE validation)
+int count_non_delimiter_words(SentenceNode* sentence);
+
 // --- Error Handling Utility ---
 const char* get_error_message(ErrorCode code);
 

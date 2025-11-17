@@ -31,6 +31,7 @@ typedef enum {
 // A node representing a single word
 typedef struct WordNode {
     char word[MAX_WORD_LEN];
+    int trailing_spaces; // Number of spaces after this word (default 1)
     struct WordNode *next;
 } WordNode;
 

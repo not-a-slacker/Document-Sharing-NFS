@@ -621,10 +621,10 @@ void handle_info(int sock, const char* buffer, const char* user) {
     
     send_response(sock, ERR_NONE, response);
 
-    // Update last accessed time and user
-    file->last_accessed_at = time(NULL);
-    strncpy(file->last_accessed_by, user, MAX_USERNAME_LEN - 1);
-    file->last_accessed_by[MAX_USERNAME_LEN - 1] = '\0';
+    // // Update last accessed time and user
+    // file->last_accessed_at = time(NULL);
+    // strncpy(file->last_accessed_by, user, MAX_USERNAME_LEN - 1);
+    // file->last_accessed_by[MAX_USERNAME_LEN - 1] = '\0';
 }
 
 void handle_access(int sock, const char* buffer, const char* user) {
