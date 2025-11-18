@@ -63,6 +63,23 @@ typedef struct {
     AccessPermission permission;
 } AccessControlEntry;
 
+// An access request from a user
+#define MAX_ACCESS_REQUESTS 50
+typedef struct {
+    char username[MAX_USERNAME_LEN];
+    AccessPermission requested_permission;
+    time_t request_time;
+} AccessRequest;
+
+// A checkpoint for file versioning
+#define MAX_CHECKPOINTS 20
+#define MAX_CHECKPOINT_TAG_LEN 64
+typedef struct {
+    char tag[MAX_CHECKPOINT_TAG_LEN];
+    time_t created_at;
+    char created_by[MAX_USERNAME_LEN];
+} CheckpointInfo;
+
 // Metadata for a single file, stored on the Name Server
 typedef struct {
     char filename[MAX_PATH_LEN];
@@ -77,6 +94,10 @@ typedef struct {
     char last_accessed_by[MAX_USERNAME_LEN]; // NEW: For INFO -l
     AccessControlEntry acl[MAX_ACL_ENTRIES];
     int acl_count;
+    AccessRequest pending_requests[MAX_ACCESS_REQUESTS];
+    int request_count;
+    CheckpointInfo checkpoints[MAX_CHECKPOINTS];
+    int checkpoint_count;
     // No FileContent here, as NM only stores metadata
 } FileInfo;
 
@@ -114,6 +135,17 @@ typedef struct {
 #define CMD_ADDACCESS "ADDACCESS" // ADDACCESS -R|-W <filename> <username>
 #define CMD_REMACCESS "REMACCESS" // REMACCESS <filename> <username>
 #define CMD_EXEC "EXEC"         // EXEC <filename>
+#define CMD_CREATEFOLDER "CREATEFOLDER" // CREATEFOLDER <foldername>
+#define CMD_MOVE "MOVE"         // MOVE <filename> <foldername>
+#define CMD_VIEWFOLDER "VIEWFOLDER" // VIEWFOLDER <foldername>
+#define CMD_REQUESTACCESS "REQUESTACCESS" // REQUESTACCESS -R|-W <filename>
+#define CMD_VIEWREQUESTS "VIEWREQUESTS" // VIEWREQUESTS <filename>
+#define CMD_APPROVEREQUEST "APPROVEREQUEST" // APPROVEREQUEST <filename> <username>
+#define CMD_DENYREQUEST "DENYREQUEST" // DENYREQUEST <filename> <username>
+#define CMD_CHECKPOINT "CHECKPOINT" // CHECKPOINT <filename> <tag>
+#define CMD_VIEWCHECKPOINT "VIEWCHECKPOINT" // VIEWCHECKPOINT <filename> <tag>
+#define CMD_REVERT "REVERT" // REVERT <filename> <tag>
+#define CMD_LISTCHECKPOINTS "LISTCHECKPOINTS" // LISTCHECKPOINTS <filename>
 
 // Storage Server -> Name Server Commands
 #define CMD_SS_REGISTER "SS_REG" // SS_REGISTER <ip> <client_port> <file1> <file2> ...
@@ -122,6 +154,12 @@ typedef struct {
 #define REQ_CREATE "REQ_CREATE" // REQ_CREATE <filename>
 #define REQ_DELETE "REQ_DELETE" // REQ_DELETE <filename>
 #define REQ_GET_CONTENT "REQ_GET_CONTENT" 
+#define REQ_CREATE_FOLDER "REQ_CREATE_FOLDER" // REQ_CREATE_FOLDER <foldername>
+#define REQ_MOVE "REQ_MOVE" // REQ_MOVE <filename> <foldername>
+#define REQ_CHECKPOINT "REQ_CHECKPOINT" // REQ_CHECKPOINT <filename> <tag>
+#define REQ_VIEWCHECKPOINT "REQ_VIEWCHECKPOINT" // REQ_VIEWCHECKPOINT <filename> <tag>
+#define REQ_REVERT "REQ_REVERT" // REQ_REVERT <filename> <tag>
+#define REQ_LISTCHECKPOINTS "REQ_LISTCHECKPOINTS" // REQ_LISTCHECKPOINTS <filename>
 #define REQ_READ_SS_INFO "REQ_READ_SS_INFO" // NM asks SS for its IP/Port to pass to client for READ/WRITE/STREAM
 #define REQ_READ_FILE_CONTENT "REQ_READ_FILE_CONTENT" // NM asks SS for file content (e.g., for EXEC)
 #define REQ_WRITE_FILE_CONTENT "REQ_WRITE_FILE_CONTENT" // NM asks SS to write (or rather, client will directly)
@@ -149,6 +187,9 @@ typedef enum {
     ERR_INTERNAL_SERVER_ERROR,
     ERR_ACL_FULL,
     ERR_USER_NOT_FOUND,
+    ERR_FOLDER_NOT_FOUND,
+    ERR_FOLDER_EXISTS,
+    ERR_INVALID_PATH,
     // Add more as needed
 } ErrorCode;
 
