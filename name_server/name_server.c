@@ -17,6 +17,7 @@
 
 // --- Global Data Stores ---
 HashMap *client_map;
+HashMap *registered_users_map; // Persist all users registered since NM start (online+offline)
 HashMap *ss_map;
 HashMap *file_map;
 HashMap *folder_map;  // Track created folders (foldername -> StorageServerInfo*)
@@ -299,6 +300,7 @@ void *handle_connection(void *socket_desc) {
 // --- Main Function ---
 int main() {
     client_map = hm_create();
+    registered_users_map = hm_create();
     ss_map = hm_create();
     file_map = hm_create();
     folder_map = hm_create();  // Initialize folder tracking
@@ -355,6 +357,8 @@ int main() {
     
     // Cleanup (this part might not be reached in an infinite loop)
     hm_destroy(client_map, free_client_info);
+    // persisted registered users map (contains all users that registered since NM start)
+    if (registered_users_map) hm_destroy(registered_users_map, free_client_info);
     hm_destroy(ss_map, free_ss_info);
     hm_destroy(file_map, free_file_info);
     close(server_sock);
@@ -375,6 +379,7 @@ void handle_client_register(int sock, const char* buffer, char* current_user) {
     char command[32];
     sscanf(buffer, "%s %s", command, current_user); // current_user is passed by reference
 
+    // Create an entry for the currently online client (this one may be removed on disconnect)
     ClientInfo *new_client = malloc(sizeof(ClientInfo));
     if (!new_client) {
         perror("Failed to allocate ClientInfo");
@@ -383,6 +388,20 @@ void handle_client_register(int sock, const char* buffer, char* current_user) {
     }
     strcpy(new_client->username, current_user);
     hm_put(client_map, current_user, new_client);
+
+    // Ensure a persistent registration record exists (separate allocation)
+    // This map stores all users registered since the Name Server started.
+    if (!hm_get(registered_users_map, current_user)) {
+        ClientInfo *reg_client = malloc(sizeof(ClientInfo));
+        if (reg_client) {
+            strcpy(reg_client->username, current_user);
+            hm_put(registered_users_map, current_user, reg_client);
+        } else {
+            // Non-fatal: continue even if persistent registration failed
+            perror("Warning: failed to allocate registered user record");
+        }
+    }
+
     printf("INFO: Client '%s' registered (socket %d).\n", current_user, sock);
     send_response(sock, ERR_NONE, "Client registered successfully.");
 }
@@ -825,9 +844,10 @@ void handle_write(int sock, const char* buffer, const char* user) {
 
 void handle_list_users(int sock) {
     char response[MAX_MSG_LEN] = "";
-    pthread_mutex_lock(&client_map->lock);
+    // Iterate the persistent registered users map (includes online and offline users)
+    pthread_mutex_lock(&registered_users_map->lock);
     for (int i = 0; i < HASH_MAP_SIZE; i++) {
-        Node* current = client_map->buckets[i];
+        Node* current = registered_users_map->buckets[i];
         while(current) {
             ClientInfo* client = (ClientInfo*)current->value;
             strcat(response, client->username);
@@ -835,7 +855,7 @@ void handle_list_users(int sock) {
             current = current->next;
         }
     }
-    pthread_mutex_unlock(&client_map->lock);
+    pthread_mutex_unlock(&registered_users_map->lock);
 
     if (strlen(response) == 0) {
         send_response(sock, ERR_NONE, "No users currently registered.");

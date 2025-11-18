@@ -11,6 +11,7 @@
 typedef struct {
     FileContent* content;
     FileContent* undo_backup; // Stores a copy of the content before the last WRITE
+    int last_op_was_undo; // Flag: 1 if last operation was UNDO, 0 otherwise
 } InMemFile;
 
 // --- Global Data ---
@@ -38,5 +39,8 @@ void handle_client_stream(int client_sock, const char* filename);
 
 // --- Utility Functions ---
 int is_file_locked(const char* filename); // Check if any sentence is locked
+
+// --- Debug Functions ---
+void print_file_structure(const char* filename, const char* operation); // Debug: print file structure
 
 #endif // SS_UTILS_H

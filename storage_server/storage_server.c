@@ -140,6 +140,7 @@ void *listen_for_nm_commands(void *arg)
                 InMemFile *new_file = malloc(sizeof(InMemFile));
                 new_file->content = create_file_content();
                 new_file->undo_backup = NULL;
+                new_file->last_op_was_undo = 0; // Initialize undo flag
                 hm_put(file_cache, filename, new_file);
 
                 send(nm_sock, RESP_SUCCESS, strlen(RESP_SUCCESS), 0);

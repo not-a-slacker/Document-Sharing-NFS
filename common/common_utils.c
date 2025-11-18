@@ -98,14 +98,51 @@ void insert_word_into_sentence(SentenceNode* sentence, int index, const char* wo
         if (sentence->tail_word == NULL) { // Sentence was empty
             sentence->tail_word = newNode;
         }
+        // Check if the word after the new head is a delimiter
+        if (newNode->next && strlen(newNode->next->word) == 1 && 
+            is_sentence_delimiter(newNode->next->word[0])) {
+            // New head should have trailing_spaces = 0 (no space before delimiter)
+            newNode->trailing_spaces = 0;
+        }
     } else { // Insert at middle or tail
         WordNode* current = sentence->head_word;
         // Traverse to the node *before* the insertion point
         for (int i = 0; i < index - 1; i++) {
             current = current->next;
         }
+        
+        // FIX: Handle trailing spaces to prevent word concatenation
+        // Check if the word being inserted is a delimiter
+        int is_delimiter = (strlen(word) == 1 && is_sentence_delimiter(word[0]));
+        
+        // If the previous word has trailing_spaces = 0, we need to:
+        // 1. If inserting a delimiter: keep trailing_spaces = 0 (no space before delimiter)
+        // 2. If inserting a regular word: Set trailing_spaces to 1 and transfer 0 to new word
+        int transferred_spaces = 0;
+        if (current->trailing_spaces == 0 && !is_delimiter) {
+            // Only force a space if NOT inserting a delimiter
+            transferred_spaces = 0;
+            current->trailing_spaces = 1; // Ensure at least one space before new word
+        }
+        
         newNode->next = current->next;
         current->next = newNode;
+        
+        // Check if the word AFTER the newly inserted word is a delimiter
+        int next_is_delimiter = (newNode->next && strlen(newNode->next->word) == 1 && 
+                                 is_sentence_delimiter(newNode->next->word[0]));
+        
+        // Apply spacing logic for the newly inserted word:
+        if (is_delimiter) {
+            // Inserted word is a delimiter - keep default trailing_spaces (will be set by caller)
+        } else if (next_is_delimiter) {
+            // Next word is a delimiter - new word should have trailing_spaces = 0
+            newNode->trailing_spaces = 0;
+        } else if (transferred_spaces == 0 && newNode->trailing_spaces == 1) {
+            // Transfer trailing_spaces = 0 from previous word if applicable
+            newNode->trailing_spaces = transferred_spaces;
+        }
+        
         if (newNode->next == NULL) { // We inserted at the tail
             sentence->tail_word = newNode;
         }
@@ -495,6 +532,7 @@ FileContent* parse_string_to_file_content(const char* raw_content) {
     int word_idx = 0;
     int space_count = 0;
     int last_was_delimiter = 0; // Track if last action was adding a delimiter
+    last_was_delimiter = last_was_delimiter;
     
     while (*ptr != '\0') {
         if (*ptr == ' ' || *ptr == '\n' || *ptr == '\t') {
@@ -513,7 +551,7 @@ FileContent* parse_string_to_file_content(const char* raw_content) {
                         word_part[word_len - 1] = '\0';
                         add_word_to_sentence(current_sentence, word_part);
                         if (current_sentence->tail_word) {
-                            current_sentence->tail_word->trailing_spaces = 1;
+                            current_sentence->tail_word->trailing_spaces = 0; // No space before delimiter
                         }
                     }
                     // Add delimiter as separate node
@@ -556,7 +594,7 @@ FileContent* parse_string_to_file_content(const char* raw_content) {
                     word_buffer[word_idx] = '\0';
                     add_word_to_sentence(current_sentence, word_buffer);
                     if (current_sentence->tail_word) {
-                        current_sentence->tail_word->trailing_spaces = 1;
+                        current_sentence->tail_word->trailing_spaces = 0; // No space before delimiter
                     }
                     word_idx = 0;
                 }
@@ -598,7 +636,7 @@ FileContent* parse_string_to_file_content(const char* raw_content) {
                 word_part[word_len - 1] = '\0';
                 add_word_to_sentence(current_sentence, word_part);
                 if (current_sentence->tail_word) {
-                    current_sentence->tail_word->trailing_spaces = 1;
+                    current_sentence->tail_word->trailing_spaces = 0; // No space before delimiter
                 }
             }
             char delim[2] = {word_buffer[word_len - 1], '\0'};
@@ -611,11 +649,12 @@ FileContent* parse_string_to_file_content(const char* raw_content) {
         }
     }
     
-    // Add final sentence if it has content OR if last action was adding a delimiter
-    // (In the latter case, we need an empty sentence after the delimiter)
-    if (current_sentence && (current_sentence->head_word != NULL || last_was_delimiter)) {
+    // Add final sentence only if it has actual content (head_word != NULL)
+    // Do NOT add empty sentences that were created after a delimiter
+    if (current_sentence && current_sentence->head_word != NULL) {
         add_sentence_to_file(file_content, current_sentence);
     } else if (current_sentence) {
+        // Free the empty sentence node to avoid memory leak
         pthread_mutex_destroy(&current_sentence->lock);
         free(current_sentence);
     }
