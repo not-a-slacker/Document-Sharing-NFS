@@ -862,6 +862,7 @@ typedef struct {
 - Tokenizes input and inserts at specified position
 - Handles sentence delimiters within inserted content
 - Adjusts indices for previous insertions in same write session
+- **Trailing Space Preservation**: After `insert_word_into_sentence()`, only overrides `trailing_spaces` if next word is NOT a delimiter (preserves correct spacing logic)
 
 **Error Conditions**:
 - Lock already held: "FAILURE Sentence is currently locked"
@@ -1071,11 +1072,18 @@ typedef struct {
   - `sentence`: Target sentence
   - `index`: Position to insert (0 = before first word)
   - `word`: Word string to insert
-- **Purpose**: Inserts word at specified position
+- **Purpose**: Inserts word at specified position while maintaining proper spacing
 - **Cases**:
   - index == 0: Insert at head
   - index == word_count: Append at tail
   - 0 < index < word_count: Insert in middle
+- **Spacing Logic**:
+  - **Previous word handling**: When previous word has `trailing_spaces = 0` and inserting a regular word (not delimiter), set previous word's `trailing_spaces = 1`
+  - **New word spacing**: 
+    - If inserting a **delimiter**: Keep default (caller sets it)
+    - If **next word is delimiter**: Set new word's `trailing_spaces = 0` (no space before delimiter)
+    - Otherwise: Transfer `trailing_spaces = 0` from previous word if applicable
+  - **Head insertion**: If next word is delimiter, set new head's `trailing_spaces = 0`
 - **Updates**: Increments word_count
 
 #### `void delete_word_from_sentence(SentenceNode* sentence, int index)`
@@ -1214,7 +1222,8 @@ typedef struct {
 - **Edge Cases**:
   - Empty strings: Returns empty FileContent
   - No delimiters: Returns single sentence with all words
-  - Trailing delimiter: Maintains empty sentinel sentence
+  - Trailing delimiter: Does NOT add empty sentence (fixed to prevent empty sentences)
+- **Empty Sentence Prevention**: Only adds sentences with actual content (`head_word != NULL`)
 
 #### `int is_sentence_delimiter(char c)`
 - **Parameters**: `c`: Character to check

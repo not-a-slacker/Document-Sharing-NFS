@@ -1,1 +1,1 @@
-word00 . word01_1 word01
+hello worldbyebye world! 10 .  

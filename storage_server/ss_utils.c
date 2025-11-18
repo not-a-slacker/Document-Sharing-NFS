@@ -78,6 +78,7 @@ InMemFile* load_file_from_disk(const char* filepath) {
 
     in_mem_file->content = parse_string_to_file_content(raw_content);
     in_mem_file->undo_backup = NULL; // No undo state initially
+    in_mem_file->last_op_was_undo = 0; // No undo performed yet
     free(raw_content);
 
     return in_mem_file;
@@ -133,6 +134,9 @@ void handle_client_read(int client_sock, const char* filename) {
         return;
     }
 
+    // Debug: Print file structure before READ
+    print_file_structure(filename, "READ");
+
     char* content_str = file_content_to_string(file->content);
     if (!content_str) {
         send(client_sock, "FAILURE Could not serialize file content.", 41, 0);
@@ -175,6 +179,8 @@ void handle_client_write(int client_sock, const char* filename, int sentence_num
         send(client_sock, "FAILURE 10 Internal server error: could not create undo backup.\n", 67, 0);
         return;
     }
+    // Clear the undo flag since we're performing a write
+    file->last_op_was_undo = 0;
     // --- END: UNDO FEATURE ---
 
     // --- CORRECTED LOGIC FOR NEW SENTENCES ---
@@ -235,29 +241,25 @@ void handle_client_write(int client_sock, const char* filename, int sentence_num
     
     printf("[SERVER DEBUG] Successfully locked sentence %d.\n", sentence_num);
     
-    // --- COPY-ON-WRITE STRATEGY ---
-    // Create a working copy ONLY if the file has content to protect
-    // For empty sentences, we work directly on the original
-    FileContent* working_copy = NULL;
-    SentenceNode* working_sentence = target_sentence; // Default to original
+    // --- SENTENCE-LEVEL COPY-ON-WRITE ---
+    // Create a working copy of ONLY this sentence so changes aren't visible to readers until ETIRW
+    // We clone the sentence structure but keep it detached from the file
+    SentenceNode* working_sentence = create_sentence_node();
+    if (!working_sentence) {
+        pthread_mutex_unlock(&target_sentence->lock);
+        send(client_sock, "FAILURE 10 Internal server error: could not create working copy.\n", 67, 0);
+        return;
+    }
     
-    // Only create working copy if the sentence has content (words)
-    if (target_sentence->word_count > 0) {
-        working_copy = clone_file_content(file->content);
-        if (!working_copy) {
-            pthread_mutex_unlock(&target_sentence->lock);
-            send(client_sock, "FAILURE 10 Internal server error: could not create working copy.\n", 67, 0);
-            return;
+    // Deep copy all words from target_sentence to working_sentence
+    WordNode* current_word = target_sentence->head_word;
+    while (current_word) {
+        add_word_to_sentence(working_sentence, current_word->word);
+        // Copy trailing_spaces too
+        if (working_sentence->tail_word) {
+            working_sentence->tail_word->trailing_spaces = current_word->trailing_spaces;
         }
-        
-        // Get the target sentence from the working copy
-        working_sentence = get_sentence_at_index(working_copy, sentence_num);
-        if (!working_sentence) {
-            pthread_mutex_unlock(&target_sentence->lock);
-            free_file_content(working_copy);
-            send(client_sock, "FAILURE 10 Internal server error: could not find sentence in working copy.\n", 77, 0);
-            return;
-        }
+        current_word = current_word->next;
     }
     
     printf("[SERVER DEBUG] Sending lock confirmation...\n");
@@ -303,14 +305,14 @@ void handle_client_write(int client_sock, const char* filename, int sentence_num
              continue;
         }
 
-        // Map word_index to actual node index (skip delimiter nodes)
+        // Map word_index to actual node index (skip delimiter nodes only when counting)
         int actual_index = 0;
         int non_delim_count = 0;
         WordNode* current = working_sentence->head_word;
         
         while (current && non_delim_count < word_index) {
             if (strlen(current->word) == 1 && is_sentence_delimiter(current->word[0])) {
-                actual_index++; // Skip delimiter node
+                actual_index++; // Skip delimiter node in counting
             } else {
                 non_delim_count++;
                 actual_index++;
@@ -318,13 +320,10 @@ void handle_client_write(int client_sock, const char* filename, int sentence_num
             current = current->next;
         }
         
-        // Skip any delimiter nodes at insertion point
-        while (current && strlen(current->word) == 1 && is_sentence_delimiter(current->word[0])) {
-            actual_index++;
-            current = current->next;
-        }
+        // Do NOT skip delimiter nodes at insertion point - user can insert before delimiters
 
         // Parse input: handle multiple spaces and split delimiters
+        // KEY: Preserve exact spacing from user input
         const char* ptr = word_content;
         int space_count = 0;
         char word_buf[MAX_WORD_LEN];
@@ -333,7 +332,7 @@ void handle_client_write(int client_sock, const char* filename, int sentence_num
         while (*ptr != '\0') {
             if (*ptr == ' ') {
                 if (word_buf_idx > 0) {
-                    // Save accumulated word
+                    // We have accumulated a word/delimiter sequence, now process it
                     word_buf[word_buf_idx] = '\0';
                     
                     // Check if word contains delimiter
@@ -347,48 +346,109 @@ void handle_client_write(int client_sock, const char* filename, int sentence_num
                     }
                     
                     if (has_delimiter) {
-                        // Split word and delimiters
-                        for (int i = 0; i < len; i++) {
+                        // Split word and delimiters, preserving internal spacing
+                        int i = 0;
+                        while (i < len) {
                             if (is_sentence_delimiter(word_buf[i])) {
-                                // Save accumulated chars as word
+                                // Save accumulated chars as word (before delimiter)
                                 if (i > 0) {
                                     char word_part[MAX_WORD_LEN];
                                     strncpy(word_part, word_buf, i);
                                     word_part[i] = '\0';
                                     insert_word_into_sentence(working_sentence, actual_index, word_part);
+                                    // Set trailing_spaces = 0 since delimiter immediately follows
+                                    WordNode* inserted = get_word_at_index(working_sentence, actual_index);
+                                    if (inserted) inserted->trailing_spaces = 0;
                                     actual_index++;
                                 }
                                 // Save delimiter as separate node
                                 char delim[2] = {word_buf[i], '\0'};
                                 insert_word_into_sentence(working_sentence, actual_index, delim);
+                                
+                                // Set delimiter trailing_spaces based on what's immediately after in the buffer
+                                WordNode* delim_node = get_word_at_index(working_sentence, actual_index);
+                                if (delim_node) {
+                                    // Check if next character in buffer is immediately another delimiter/word
+                                    if (i + 1 < len) {
+                                        // There's more content in this token, no space within the token
+                                        delim_node->trailing_spaces = 0;
+                                    } else {
+                                        // End of this token, will be followed by space_count spaces
+                                        delim_node->trailing_spaces = 0; // Will be set later if spaces follow
+                                    }
+                                }
+                                
                                 actual_index++;
                                 // Move remaining part to start of buffer
-                                memmove(word_buf, word_buf + i + 1, len - i);
-                                len = len - i - 1;
-                                i = -1; // Reset to check from start
+                                int remaining = len - i - 1;
+                                if (remaining > 0) {
+                                    memmove(word_buf, word_buf + i + 1, remaining);
+                                    word_buf[remaining] = '\0'; // Null-terminate
+                                    len = remaining;
+                                    i = 0; // Reset to check from start
+                                } else {
+                                    word_buf[0] = '\0';
+                                    len = 0;
+                                    break;
+                                }
+                            } else {
+                                i++;
                             }
                         }
-                        // Save any remaining part
-                        if (strlen(word_buf) > 0) {
+                        // Save any remaining part after last delimiter
+                        if (len > 0 && word_buf[0] != '\0') {
                             insert_word_into_sentence(working_sentence, actual_index, word_buf);
+                            
+                            // Only override trailing_spaces if next word is NOT a delimiter
+                            // insert_word_into_sentence already sets it correctly for delimiters
+                            WordNode* inserted = get_word_at_index(working_sentence, actual_index);
+                            if (inserted && inserted->next) {
+                                // Check if next word is NOT a delimiter before overriding
+                                int next_is_delim = (strlen(inserted->next->word) == 1 && 
+                                                    is_sentence_delimiter(inserted->next->word[0]));
+                                if (!next_is_delim) {
+                                    inserted->trailing_spaces = 0; // Will be set by space_count
+                                }
+                            } else if (inserted && !inserted->next) {
+                                // No next word, safe to set to 0
+                                inserted->trailing_spaces = 0;
+                            }
+                            
                             actual_index++;
                         }
                     } else {
                         // Regular word without delimiter
                         insert_word_into_sentence(working_sentence, actual_index, word_buf);
+                        
+                        // Only override trailing_spaces if next word is NOT a delimiter
+                        WordNode* inserted_node = get_word_at_index(working_sentence, actual_index);
+                        if (inserted_node && inserted_node->next) {
+                            // Check if next word is NOT a delimiter before overriding
+                            int next_is_delim = (strlen(inserted_node->next->word) == 1 && 
+                                                is_sentence_delimiter(inserted_node->next->word[0]));
+                            if (!next_is_delim) {
+                                inserted_node->trailing_spaces = 0; // Will be set by space_count
+                            }
+                        } else if (inserted_node && !inserted_node->next) {
+                            // No next word, safe to set to 0
+                            inserted_node->trailing_spaces = 0;
+                        }
+                        
                         actual_index++;
                     }
                     
                     word_buf_idx = 0;
-                    space_count = 1;
+                    space_count = 1; // Start counting spaces after this word
                 } else {
+                    // Multiple consecutive spaces
                     space_count++;
                 }
                 ptr++;
             } else {
-                // Set trailing spaces for previous word
+                // Non-space character
+                // If we have accumulated spaces, apply them to the previous inserted node
                 if (word_buf_idx == 0 && actual_index > 0 && space_count > 0) {
-                    WordNode* prev_word = get_word_at_index(working_sentence, actual_index - 1);
+                    WordNode* prev_word = get_word_at_index(target_sentence, actual_index - 1);
                     if (prev_word) {
                         prev_word->trailing_spaces = space_count;
                     }
@@ -419,29 +479,85 @@ void handle_client_write(int client_sock, const char* filename, int sentence_num
             
             if (has_delimiter) {
                 // Split word and delimiters
-                for (int i = 0; i < len; i++) {
+                int i = 0;
+                while (i < len) {
                     if (is_sentence_delimiter(word_buf[i])) {
+                        // Save accumulated chars as word (before delimiter)
                         if (i > 0) {
                             char word_part[MAX_WORD_LEN];
                             strncpy(word_part, word_buf, i);
                             word_part[i] = '\0';
                             insert_word_into_sentence(working_sentence, actual_index, word_part);
+                            // Set trailing_spaces = 0 since delimiter immediately follows
+                            WordNode* inserted = get_word_at_index(working_sentence, actual_index);
+                            if (inserted) inserted->trailing_spaces = 0;
                             actual_index++;
                         }
+                        // Save delimiter as separate node
                         char delim[2] = {word_buf[i], '\0'};
                         insert_word_into_sentence(working_sentence, actual_index, delim);
+                        
+                        // Set delimiter trailing_spaces based on what's immediately after in buffer
+                        WordNode* delim_node = get_word_at_index(working_sentence, actual_index);
+                        if (delim_node) {
+                            // Check if there's more content immediately after
+                            if (i + 1 < len) {
+                                // More content in this token, no space
+                                delim_node->trailing_spaces = 0;
+                            } else {
+                                // Last character in input, default to 1
+                                delim_node->trailing_spaces = 1;
+                            }
+                        }
+                        
                         actual_index++;
-                        memmove(word_buf, word_buf + i + 1, len - i);
-                        len = len - i - 1;
-                        i = -1;
+                        // Move remaining part to start of buffer
+                        int remaining = len - i - 1;
+                        if (remaining > 0) {
+                            memmove(word_buf, word_buf + i + 1, remaining);
+                            word_buf[remaining] = '\0'; // Null-terminate
+                            len = remaining;
+                            i = 0; // Reset to check from start
+                        } else {
+                            word_buf[0] = '\0';
+                            len = 0;
+                            break;
+                        }
+                    } else {
+                        i++;
                     }
                 }
-                if (strlen(word_buf) > 0) {
+                // Save any remaining part after last delimiter
+                if (len > 0 && word_buf[0] != '\0') {
                     insert_word_into_sentence(working_sentence, actual_index, word_buf);
+                    
+                    // Final word gets default trailing_spaces = 1
+                    WordNode* inserted_node = get_word_at_index(working_sentence, actual_index);
+                    if (inserted_node) {
+                        inserted_node->trailing_spaces = 1;
+                    }
+                    
                     actual_index++;
                 }
             } else {
+                // Regular word without delimiter at the end
                 insert_word_into_sentence(working_sentence, actual_index, word_buf);
+                
+                // Only override trailing_spaces if next word is NOT a delimiter
+                WordNode* inserted_node = get_word_at_index(working_sentence, actual_index);
+                if (inserted_node && inserted_node->next) {
+                    // Check if next word is NOT a delimiter before overriding
+                    int next_is_delim = (strlen(inserted_node->next->word) == 1 && 
+                                        is_sentence_delimiter(inserted_node->next->word[0]));
+                    if (!next_is_delim) {
+                        inserted_node->trailing_spaces = 1; // Default for non-delimiter following
+                    }
+                    // If next IS a delimiter, keep the value set by insert_word_into_sentence (0)
+                } else if (inserted_node && !inserted_node->next) {
+                    // No next word, safe to set to 1
+                    inserted_node->trailing_spaces = 1;
+                }
+                
                 actual_index++;
             }
         }
@@ -453,22 +569,25 @@ void handle_client_write(int client_sock, const char* filename, int sentence_num
 
     // If write was aborted (client disconnected), discard changes
     if (write_aborted) {
-        printf("[SERVER DEBUG] Write aborted, discarding changes.\n");
-        if (working_copy) {
-            free_file_content(working_copy);
-        }
+        printf("[SERVER DEBUG] Write aborted, discarding working copy and releasing lock.\n");
+        // Free the working sentence (it was never committed)
+        pthread_mutex_destroy(&working_sentence->lock);
+        free_word_list(working_sentence->head_word);
+        free(working_sentence);
         pthread_mutex_unlock(&target_sentence->lock);
         return;
     }
 
     // --- SPLIT SENTENCE AT DELIMITERS ---
-    // Check if sentence contains any delimiter nodes and split accordingly
-    FileContent* target_content = working_copy ? working_copy : file->content;
-    SentenceNode* sentence_to_process = working_copy ? working_sentence : target_sentence;
+    // Split whenever there are ANY delimiters in the sentence
+    // Each delimiter creates its own sentence according to the spec
+    FileContent* target_content = file->content;
+    SentenceNode* sentence_to_process = working_sentence;
     
-    // Find delimiter nodes and split
+    // Check if sentence contains any delimiter nodes
     WordNode* curr = sentence_to_process->head_word;
     int has_delimiters = 0;
+    
     while (curr) {
         if (strlen(curr->word) == 1 && is_sentence_delimiter(curr->word[0])) {
             has_delimiters = 1;
@@ -512,30 +631,38 @@ void handle_client_write(int client_sock, const char* filename, int sentence_num
     }
     // --- END OF RE-PARSE LOGIC ---
 
-    // --- ATOMIC SWAP: Replace original with working copy (if we created one) ---
-    if (working_copy) {
-        // This is the critical section - we swap the file content atomically
-        FileContent* old_content = file->content;
-        file->content = working_copy;
+    // --- ATOMIC COMMIT: Replace target_sentence content with working_sentence ---
+    // This is where changes become visible to readers
+    printf("[SERVER DEBUG] Committing changes to sentence %d...\n", sentence_num);
+    
+    // If we split into multiple sentences, working_sentence is already handled
+    // and target_sentence was unlinked/freed in the split logic above
+    if (!has_delimiters) {
+        // No split occurred - we need to swap the sentence content
+        // Free old words in target_sentence
+        free_word_list(target_sentence->head_word);
         
-        // Unlock the sentence in the OLD content (the one we're about to free)
-        printf("[SERVER DEBUG] Unlocking sentence %d in old content...\n", sentence_num);
-        pthread_mutex_unlock(&target_sentence->lock);
-        printf("[SERVER DEBUG] Unlocked sentence %d.\n", sentence_num);
+        // Copy working_sentence structure into target_sentence
+        target_sentence->head_word = working_sentence->head_word;
+        target_sentence->tail_word = working_sentence->tail_word;
+        target_sentence->word_count = working_sentence->word_count;
         
-        // Free the old content
-        free_file_content(old_content);
-    } else {
-        // No working copy - we modified the original directly
-        // Just unlock the sentence
-        printf("[SERVER DEBUG] Unlocking sentence %d...\n", sentence_num);
-        pthread_mutex_unlock(&target_sentence->lock);
-        printf("[SERVER DEBUG] Unlocked sentence %d.\n", sentence_num);
+        // Free working_sentence shell (but not its words, we just transferred them)
+        pthread_mutex_destroy(&working_sentence->lock);
+        free(working_sentence);
     }
+    
+    // Unlock the sentence - changes are now visible
+    printf("[SERVER DEBUG] Unlocking sentence %d...\n", sentence_num);
+    pthread_mutex_unlock(&target_sentence->lock);
+    printf("[SERVER DEBUG] Unlocked sentence %d.\n", sentence_num);
 
     // Persist changes to disk
     char filepath[MAX_PATH_LEN];
     snprintf(filepath, sizeof(filepath), "%s/%s", STORAGE_DIR, filename); 
+    
+    // Debug: Print file structure after WRITE
+    print_file_structure(filename, "WRITE");
     
     printf("[SERVER DEBUG] Sending final confirmation...\n");
     if (save_file_to_disk(filepath, file) == 0) {
@@ -560,11 +687,21 @@ void handle_client_undo(int client_sock, const char* filename) {
         return;
     }
 
+    // Check if last operation was an undo
+    if (file->last_op_was_undo) {
+        send(client_sock, "FAILURE Only one level undo supported, no writes since last undo.\n", 67, 0);
+        printf("WARN: UNDO rejected for file '%s' - consecutive undo attempt.\n", filename);
+        return;
+    }
+
     // Swap the current content with the backup
     printf("INFO: Performing UNDO on file '%s'.\n", filename);
     FileContent* temp = file->content;
     file->content = file->undo_backup;
     file->undo_backup = temp; // The reverted content is now the new backup
+
+    // Set the flag to indicate last operation was an undo
+    file->last_op_was_undo = 1;
 
     // Persist the reverted content to disk
     char filepath[MAX_PATH_LEN];
@@ -631,4 +768,55 @@ int is_file_locked(const char* filename) {
     }
     
     return 0; // No sentences are locked
+}
+
+// Debug function to print file structure in linked list form
+void print_file_structure(const char* filename, const char* operation) {
+    InMemFile* file = (InMemFile*)hm_get(file_cache, filename);
+    if (!file) {
+        printf("\n=== [DEBUG %s] File '%s' not found ===\n", operation, filename);
+        return;
+    }
+    
+    printf("\n=== [DEBUG %s] File Structure for '%s' ===\n", operation, filename);
+    printf("Total sentences: %d\n", file->content->sentence_count);
+    
+    SentenceNode* current_sentence = file->content->head_sentence;
+    int sentence_idx = 0;
+    
+    while (current_sentence) {
+        printf("Sentence %d (word_count=%d):\n", sentence_idx, current_sentence->word_count);
+        
+        WordNode* current_word = current_sentence->head_word;
+        int word_idx = 0;
+        
+        while (current_word) {
+            printf("  [%d] word=\"%s\" trailing_spaces=%d", 
+                   word_idx, current_word->word, current_word->trailing_spaces);
+            
+            // Mark if it's a delimiter
+            if (strlen(current_word->word) == 1 && is_sentence_delimiter(current_word->word[0])) {
+                printf(" (DELIMITER)");
+            }
+            printf("\n");
+            
+            current_word = current_word->next;
+            word_idx++;
+        }
+        
+        // Show the rendered sentence
+        char* rendered = sentence_to_string(current_sentence);
+        printf("  Rendered: \"%s\"\n", rendered ? rendered : "(null)");
+        if (rendered) free(rendered);
+        
+        current_sentence = current_sentence->next;
+        sentence_idx++;
+    }
+    
+    // Show complete file rendering
+    char* full_content = file_content_to_string(file->content);
+    printf("Complete file: \"%s\"\n", full_content ? full_content : "(null)");
+    if (full_content) free(full_content);
+    
+    printf("=== [DEBUG %s END] ===\n\n", operation);
 }
