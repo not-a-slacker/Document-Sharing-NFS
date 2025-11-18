@@ -153,6 +153,7 @@ typedef struct {
 
 // Name Server -> Storage Server Commands
 #define REQ_CREATE "REQ_CREATE" // REQ_CREATE <filename>
+#define REQ_CREATE_WITH_CONTENT "REQ_CREATE_WITH_CONTENT" // REQ_CREATE_WITH_CONTENT <filename>\n<content>
 #define REQ_DELETE "REQ_DELETE" // REQ_DELETE <filename>
 #define REQ_GET_CONTENT "REQ_GET_CONTENT" 
 #define REQ_CREATE_FOLDER "REQ_CREATE_FOLDER" // REQ_CREATE_FOLDER <foldername>
@@ -161,6 +162,9 @@ typedef struct {
 #define REQ_VIEWCHECKPOINT "REQ_VIEWCHECKPOINT" // REQ_VIEWCHECKPOINT <filename> <tag>
 #define REQ_REVERT "REQ_REVERT" // REQ_REVERT <filename> <tag>
 #define REQ_LISTCHECKPOINTS "REQ_LISTCHECKPOINTS" // REQ_LISTCHECKPOINTS <filename>
+#define REQ_GET_CHECKPOINT "REQ_GET_CHECKPOINT" // REQ_GET_CHECKPOINT <filename> <tag> - Get checkpoint content
+#define REQ_CREATE_CHECKPOINT_WITH_CONTENT "REQ_CREATE_CHECKPOINT_WITH_CONTENT" // REQ_CREATE_CHECKPOINT_WITH_CONTENT <filename> <tag>\n<content>
+#define REQ_DELETE_CHECKPOINT "REQ_DELETE_CHECKPOINT" // REQ_DELETE_CHECKPOINT <filename> <tag>
 #define REQ_READ_SS_INFO "REQ_READ_SS_INFO" // NM asks SS for its IP/Port to pass to client for READ/WRITE/STREAM
 #define REQ_READ_FILE_CONTENT "REQ_READ_FILE_CONTENT" // NM asks SS for file content (e.g., for EXEC)
 #define REQ_WRITE_FILE_CONTENT "REQ_WRITE_FILE_CONTENT" // NM asks SS to write (or rather, client will directly)
