@@ -1,5 +1,5 @@
 // File: docs++/client/client_utils.h
-
+//############## LLM Generated Code #######
 #ifndef CLIENT_UTILS_H
 #define CLIENT_UTILS_H
 
@@ -22,3 +22,4 @@ void handle_undo_on_ss(const char* filename, const char* ss_ip, int ss_port);
 void handle_stream_from_ss(const char* filename, const char* ss_ip, int ss_port);
 
 #endif // CLIENT_UTILS_H
+//############## LLM Generated Code #######

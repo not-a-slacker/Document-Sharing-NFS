@@ -1,5 +1,5 @@
 // File: docs++/name_server/name_server.c
-
+//############## LLM Generated Code #######
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -2193,3 +2193,4 @@ void handle_list_checkpoints(int sock, const char* buffer, const char* user) {
     send_response(sock, ERR_NONE, response);
     printf("INFO: User '%s' listed checkpoints for file '%s'.\n", user, filename);
 }
+//############## LLM Generated Code #######

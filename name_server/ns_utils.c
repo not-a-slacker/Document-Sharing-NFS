@@ -1,5 +1,5 @@
 // File: docs++/name_server/ns_utils.c
-
+//############## LLM Generated Code #######
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -142,3 +142,4 @@ void free_file_info(void* info) {
         free(info);
     }
 }
+//############## LLM Generated Code #######

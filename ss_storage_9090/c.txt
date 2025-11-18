@@ -1,3 +1,0 @@
-echo hello world
-ls
-echo bye world! 

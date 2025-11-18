@@ -1,5 +1,5 @@
 // File: docs++/name_server/ns_utils.h
-
+//############## LLM Generated Code #######
 #ifndef NS_UTILS_H
 #define NS_UTILS_H
 
@@ -31,3 +31,4 @@ void hm_destroy(HashMap *map, void (*free_value)(void*));
 void free_file_info(void* info);
 
 #endif // NS_UTILS_H
+//############## LLM Generated Code #######

@@ -1,5 +1,5 @@
 // File: docs++/client/client.c
-
+//############## LLM Generated Code #######
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -177,3 +177,4 @@ int main(int argc, char *argv[]) {
     close(nm_sock);
     return 0;
 }
+//############## LLM Generated Code #######

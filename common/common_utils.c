@@ -1,5 +1,5 @@
 // File: docs++/common/common_utils.c
-
+//############## LLM Generated Code #######
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -16,7 +16,14 @@ WordNode* create_word_node(const char* word) {
     }
     strncpy(newNode->word, word, MAX_WORD_LEN - 1);
     newNode->word[MAX_WORD_LEN - 1] = '\0';
-    newNode->trailing_spaces = 1; // Default: single space after word
+    
+    // Check if this is a delimiter - delimiters should have trailing_spaces = 0 by default
+    if (strlen(word) == 1 && is_sentence_delimiter(word[0])) {
+        newNode->trailing_spaces = 0; // Delimiters have no trailing space by default
+    } else {
+        newNode->trailing_spaces = 1; // Regular words have single space after word
+    }
+    printf("[TS DEBUG] %s:%s initialized trailing_spaces of word '%s' to %d\n", __FILE__, __func__, newNode->word, newNode->trailing_spaces);
     newNode->is_newline = 0; // Default: not a newline node
     newNode->next = NULL;
     return newNode;
@@ -31,6 +38,7 @@ WordNode* create_newline_node() {
     }
     strcpy(newNode->word, "\\n"); // Store literal "\n" string
     newNode->trailing_spaces = 0; // Newlines have no trailing spaces by default
+    printf("[TS DEBUG] %s:%s initialized trailing_spaces of newline node '%s' to %d\n", __FILE__, __func__, newNode->word, newNode->trailing_spaces);
     newNode->is_newline = 1; // Mark as newline node
     newNode->next = NULL;
     return newNode;
@@ -126,7 +134,9 @@ void insert_word_into_sentence(SentenceNode* sentence, int index, const char* wo
         if (newNode->next && strlen(newNode->next->word) == 1 && 
             is_sentence_delimiter(newNode->next->word[0])) {
             // New head should have trailing_spaces = 0 (no space before delimiter)
+            int _old_ts = newNode->trailing_spaces;
             newNode->trailing_spaces = 0;
+            printf("[TS DEBUG] %s:%s changed trailing_spaces of word '%s' from %d to %d\n", __FILE__, __func__, newNode->word, _old_ts, newNode->trailing_spaces);
         }
     } else { // Insert at middle or tail
         WordNode* current = sentence->head_word;
@@ -146,7 +156,11 @@ void insert_word_into_sentence(SentenceNode* sentence, int index, const char* wo
         if (current->trailing_spaces == 0 && !is_delimiter) {
             // Only force a space if NOT inserting a delimiter
             transferred_spaces = 0;
-            current->trailing_spaces = 1; // Ensure at least one space before new word
+            {
+                int _old_ts = current->trailing_spaces;
+                current->trailing_spaces = 1; // Ensure at least one space before new word
+                printf("[TS DEBUG] %s:%s changed trailing_spaces of word '%s' from %d to %d\n", __FILE__, __func__, current->word, _old_ts, current->trailing_spaces);
+            }
         }
         
         newNode->next = current->next;
@@ -161,10 +175,18 @@ void insert_word_into_sentence(SentenceNode* sentence, int index, const char* wo
             // Inserted word is a delimiter - keep default trailing_spaces (will be set by caller)
         } else if (next_is_delimiter) {
             // Next word is a delimiter - new word should have trailing_spaces = 0
-            newNode->trailing_spaces = 0;
+            {
+                int _old_ts = newNode->trailing_spaces;
+                newNode->trailing_spaces = 0;
+                printf("[TS DEBUG] %s:%s changed trailing_spaces of word '%s' from %d to %d\n", __FILE__, __func__, newNode->word, _old_ts, newNode->trailing_spaces);
+            }
         } else if (transferred_spaces == 0 && newNode->trailing_spaces == 1) {
             // Transfer trailing_spaces = 0 from previous word if applicable
-            newNode->trailing_spaces = transferred_spaces;
+            {
+                int _old_ts = newNode->trailing_spaces;
+                newNode->trailing_spaces = transferred_spaces;
+                printf("[TS DEBUG] %s:%s changed trailing_spaces of word '%s' from %d to %d\n", __FILE__, __func__, newNode->word, _old_ts, newNode->trailing_spaces);
+            }
         }
         
         if (newNode->next == NULL) { // We inserted at the tail
@@ -431,9 +453,7 @@ char* file_content_to_string(FileContent* file_content) {
         strcat(result, sentence_str);
         free(sentence_str);
 
-        if (current_sentence->next) {
-            strcat(result, " "); // Single space between sentences
-        }
+        // Don't add automatic space - rely on trailing_spaces in delimiter nodes
         current_sentence = current_sentence->next;
     }
     return result;
@@ -601,14 +621,16 @@ FileContent* parse_string_to_file_content(const char* raw_content) {
                 int word_len = strlen(word_buffer);
                 if (word_len > 0 && is_sentence_delimiter(word_buffer[word_len - 1])) {
                     // Split: word without delimiter + delimiter as separate node
-                    if (word_len > 1) {
+                        if (word_len > 1) {
                         char word_part[MAX_WORD_LEN];
                         strncpy(word_part, word_buffer, word_len - 1);
                         word_part[word_len - 1] = '\0';
                         add_word_to_sentence(current_sentence, word_part);
-                        if (current_sentence->tail_word) {
-                            current_sentence->tail_word->trailing_spaces = 0; // No space before delimiter
-                        }
+                            if (current_sentence->tail_word) {
+                                int _old = current_sentence->tail_word->trailing_spaces;
+                                current_sentence->tail_word->trailing_spaces = 0; // No space before delimiter
+                                printf("[TS DEBUG] %s:%s changed trailing_spaces of word '%s' from %d to %d\n", __FILE__, __func__, current_sentence->tail_word->word, _old, current_sentence->tail_word->trailing_spaces);
+                            }
                     }
                     // Add delimiter as separate node
                     char delim[2] = {word_buffer[word_len - 1], '\0'};
@@ -626,7 +648,9 @@ FileContent* parse_string_to_file_content(const char* raw_content) {
                     // Regular word - set trailing_spaces to 0 before newline
                     add_word_to_sentence(current_sentence, word_buffer);
                     if (current_sentence->tail_word) {
+                        int _old = current_sentence->tail_word->trailing_spaces;
                         current_sentence->tail_word->trailing_spaces = 0; // No space before \n
+                        printf("[TS DEBUG] %s:%s changed trailing_spaces of word '%s' from %d to %d (before \n)\n", __FILE__, __func__, current_sentence->tail_word->word, _old, current_sentence->tail_word->trailing_spaces);
                     }
                     last_was_delimiter = 0; // Reset flag
                 }
@@ -635,7 +659,9 @@ FileContent* parse_string_to_file_content(const char* raw_content) {
                 // No current word being built, but set previous word's trailing_spaces
                 // based on space_count before the \n
                 if (space_count > 0) {
+                    int _old = current_sentence->tail_word->trailing_spaces;
                     current_sentence->tail_word->trailing_spaces = space_count;
+                    printf("[TS DEBUG] %s:%s changed trailing_spaces of word '%s' from %d to %d (space_count before \n)\n", __FILE__, __func__, current_sentence->tail_word->word, _old, current_sentence->tail_word->trailing_spaces);
                 }
             }
             
@@ -644,6 +670,7 @@ FileContent* parse_string_to_file_content(const char* raw_content) {
             if (newline_node) {
                 // Set trailing spaces based on what comes after \n
                 newline_node->trailing_spaces = space_count > 0 ? space_count : 0;
+                printf("[TS DEBUG] %s:%s initialized trailing_spaces of newline node '%s' to %d\n", __FILE__, __func__, newline_node->word, newline_node->trailing_spaces);
                 
                 // Manually add to sentence (to avoid incrementing word_count)
                 if (current_sentence->head_word == NULL) {
@@ -668,14 +695,16 @@ FileContent* parse_string_to_file_content(const char* raw_content) {
                 int word_len = strlen(word_buffer);
                 if (word_len > 0 && is_sentence_delimiter(word_buffer[word_len - 1])) {
                     // Split: word without delimiter + delimiter as separate node
-                    if (word_len > 1) {
+                        if (word_len > 1) {
                         char word_part[MAX_WORD_LEN];
                         strncpy(word_part, word_buffer, word_len - 1);
                         word_part[word_len - 1] = '\0';
                         add_word_to_sentence(current_sentence, word_part);
-                        if (current_sentence->tail_word) {
-                            current_sentence->tail_word->trailing_spaces = 0; // No space before delimiter
-                        }
+                            if (current_sentence->tail_word) {
+                                int _old = current_sentence->tail_word->trailing_spaces;
+                                current_sentence->tail_word->trailing_spaces = 0; // No space before delimiter
+                                printf("[TS DEBUG] %s:%s changed trailing_spaces of word '%s' from %d to %d\n", __FILE__, __func__, current_sentence->tail_word->word, _old, current_sentence->tail_word->trailing_spaces);
+                            }
                     }
                     // Add delimiter as separate node
                     char delim[2] = {word_buffer[word_len - 1], '\0'};
@@ -752,14 +781,16 @@ FileContent* parse_string_to_file_content(const char* raw_content) {
         
         // Check if word ends with delimiter
         int word_len = strlen(word_buffer);
-        if (word_len > 0 && is_sentence_delimiter(word_buffer[word_len - 1])) {
+                if (word_len > 0 && is_sentence_delimiter(word_buffer[word_len - 1])) {
             if (word_len > 1) {
                 char word_part[MAX_WORD_LEN];
                 strncpy(word_part, word_buffer, word_len - 1);
                 word_part[word_len - 1] = '\0';
                 add_word_to_sentence(current_sentence, word_part);
                 if (current_sentence->tail_word) {
+                    int _old = current_sentence->tail_word->trailing_spaces;
                     current_sentence->tail_word->trailing_spaces = 0; // No space before delimiter
+                    printf("[TS DEBUG] %s:%s changed trailing_spaces of word '%s' from %d to %d\n", __FILE__, __func__, current_sentence->tail_word->word, _old, current_sentence->tail_word->trailing_spaces);
                 }
             }
             char delim[2] = {word_buffer[word_len - 1], '\0'};
@@ -919,3 +950,4 @@ const char* get_error_message(ErrorCode code) {
         default: return "Unknown error.";
     }
 }
+//############## LLM Generated Code #######

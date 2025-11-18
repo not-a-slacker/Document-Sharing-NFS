@@ -1,5 +1,5 @@
 // File: docs++/common/common_utils.h
-
+//############## LLM Generated Code #######
 #ifndef COMMON_UTILS_H
 #define COMMON_UTILS_H
 
@@ -63,3 +63,4 @@ void join_paths(const char* base, const char* name, char* result);
 const char* get_error_message(ErrorCode code);
 
 #endif // COMMON_UTILS_H
+//############## LLM Generated Code #######
