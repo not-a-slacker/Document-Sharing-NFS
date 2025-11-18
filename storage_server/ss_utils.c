@@ -283,13 +283,39 @@ void handle_client_write(int client_sock, const char* filename, int sentence_num
     }
     
     // Deep copy all words from target_sentence to working_sentence
+    // IMPORTANT: Must preserve is_newline flag and NOT increment word_count for newlines
     WordNode* current_word = target_sentence->head_word;
     while (current_word) {
-        add_word_to_sentence(working_sentence, current_word->word);
-        // Copy trailing_spaces too
-        if (working_sentence->tail_word) {
-            working_sentence->tail_word->trailing_spaces = current_word->trailing_spaces;
+        WordNode* new_node = NULL;
+        
+        // Check if this is a newline node
+        if (current_word->is_newline) {
+            // Create newline node (doesn't increment word_count)
+            new_node = create_newline_node();
+        } else {
+            // Create regular word node
+            new_node = create_word_node(current_word->word);
         }
+        
+        if (new_node) {
+            // Copy trailing_spaces
+            new_node->trailing_spaces = current_word->trailing_spaces;
+            
+            // Manually add to working_sentence (for newlines, skip word_count increment)
+            if (working_sentence->head_word == NULL) {
+                working_sentence->head_word = new_node;
+                working_sentence->tail_word = new_node;
+            } else {
+                working_sentence->tail_word->next = new_node;
+                working_sentence->tail_word = new_node;
+            }
+            
+            // Only increment word_count for non-newline nodes
+            if (!current_word->is_newline) {
+                working_sentence->word_count++;
+            }
+        }
+        
         current_word = current_word->next;
     }
     
@@ -327,7 +353,7 @@ void handle_client_write(int client_sock, const char* filename, int sentence_num
             continue;
         }
 
-        // Calculate the valid word count (excluding delimiter-only nodes)
+        // Calculate the valid word count (excluding delimiter-only nodes and newline nodes)
         int valid_word_count = count_non_delimiter_words(working_sentence);
         
         // Basic validation using non-delimiter word count
@@ -336,14 +362,17 @@ void handle_client_write(int client_sock, const char* filename, int sentence_num
              continue;
         }
 
-        // Map word_index to actual node index (skip delimiter nodes only when counting)
+        // Map word_index to actual node index (skip delimiter nodes AND newline nodes when counting)
         int actual_index = 0;
         int non_delim_count = 0;
         WordNode* current = working_sentence->head_word;
         
         while (current && non_delim_count < word_index) {
+            // Skip delimiter nodes and newline nodes when counting
             if (strlen(current->word) == 1 && is_sentence_delimiter(current->word[0])) {
                 actual_index++; // Skip delimiter node in counting
+            } else if (is_newline_node(current)) {
+                actual_index++; // Skip newline node in counting
             } else {
                 non_delim_count++;
                 actual_index++;
@@ -353,7 +382,7 @@ void handle_client_write(int client_sock, const char* filename, int sentence_num
         
         // Do NOT skip delimiter nodes at insertion point - user can insert before delimiters
 
-        // Parse input: handle multiple spaces and split delimiters
+        // Parse input: handle multiple spaces, split delimiters, and split \n sequences
         // KEY: Preserve exact spacing from user input
         const char* ptr = word_content;
         int space_count = 0;
@@ -361,6 +390,114 @@ void handle_client_write(int client_sock, const char* filename, int sentence_num
         int word_buf_idx = 0;
         
         while (*ptr != '\0') {
+            // Check for \n (backslash followed by 'n') sequence
+            if (*ptr == '\\' && *(ptr + 1) == 'n') {
+                // Save current word buffer if not empty
+                if (word_buf_idx > 0) {
+                    word_buf[word_buf_idx] = '\0';
+                    
+                    // Check if word contains delimiter and split if needed
+                    int len = strlen(word_buf);
+                    int has_delimiter = 0;
+                    for (int i = 0; i < len; i++) {
+                        if (is_sentence_delimiter(word_buf[i])) {
+                            has_delimiter = 1;
+                            break;
+                        }
+                    }
+                    
+                    if (has_delimiter) {
+                        // Split word and delimiters
+                        int i = 0;
+                        while (i < len) {
+                            if (is_sentence_delimiter(word_buf[i])) {
+                                if (i > 0) {
+                                    char word_part[MAX_WORD_LEN];
+                                    strncpy(word_part, word_buf, i);
+                                    word_part[i] = '\0';
+                                    insert_word_into_sentence(working_sentence, actual_index, word_part);
+                                    WordNode* inserted = get_word_at_index(working_sentence, actual_index);
+                                    if (inserted) inserted->trailing_spaces = 0;
+                                    actual_index++;
+                                }
+                                char delim[2] = {word_buf[i], '\0'};
+                                insert_word_into_sentence(working_sentence, actual_index, delim);
+                                actual_index++;
+                                
+                                int remaining = len - i - 1;
+                                if (remaining > 0) {
+                                    memmove(word_buf, word_buf + i + 1, remaining);
+                                    word_buf[remaining] = '\0';
+                                    len = remaining;
+                                    i = 0;
+                                } else {
+                                    word_buf[0] = '\0';
+                                    len = 0;
+                                    break;
+                                }
+                            } else {
+                                i++;
+                            }
+                        }
+                        if (len > 0 && word_buf[0] != '\0') {
+                            insert_word_into_sentence(working_sentence, actual_index, word_buf);
+                            WordNode* inserted = get_word_at_index(working_sentence, actual_index);
+                            if (inserted) inserted->trailing_spaces = 0;
+                            actual_index++;
+                        }
+                    } else {
+                        // Regular word without delimiter
+                        insert_word_into_sentence(working_sentence, actual_index, word_buf);
+                        WordNode* inserted = get_word_at_index(working_sentence, actual_index);
+                        if (inserted) inserted->trailing_spaces = 0; // No space before \n
+                        actual_index++;
+                    }
+                    word_buf_idx = 0;
+                }
+                
+                // Insert newline node at the correct position
+                WordNode* newline_node = create_newline_node();
+                if (newline_node) {
+                    newline_node->trailing_spaces = 0;
+                    
+                    // Manually insert at actual_index position WITHOUT incrementing word_count
+                    if (actual_index == 0 || working_sentence->head_word == NULL) {
+                        // Insert at head
+                        newline_node->next = working_sentence->head_word;
+                        working_sentence->head_word = newline_node;
+                        if (working_sentence->tail_word == NULL) {
+                            working_sentence->tail_word = newline_node;
+                        }
+                    } else {
+                        // Insert at position actual_index
+                        WordNode* current = working_sentence->head_word;
+                        int pos = 0;
+                        
+                        // Navigate to the node before insertion point
+                        while (current && pos < actual_index - 1) {
+                            current = current->next;
+                            pos++;
+                        }
+                        
+                        if (current) {
+                            newline_node->next = current->next;
+                            current->next = newline_node;
+                            
+                            if (newline_node->next == NULL) {
+                                working_sentence->tail_word = newline_node;
+                            }
+                        }
+                    }
+                    // Note: Do NOT increment word_count for newline nodes
+                    // But DO increment actual_index to maintain correct position
+                    actual_index++;
+                }
+                
+                ptr += 2; // Skip both '\' and 'n'
+                space_count = 0;
+                continue;
+            }
+            
             if (*ptr == ' ') {
                 if (word_buf_idx > 0) {
                     // We have accumulated a word/delimiter sequence, now process it
@@ -498,98 +635,186 @@ void handle_client_write(int client_sock, const char* filename, int sentence_num
         if (word_buf_idx > 0) {
             word_buf[word_buf_idx] = '\0';
             
-            // Check for delimiters
-            int len = strlen(word_buf);
-            int has_delimiter = 0;
-            for (int i = 0; i < len; i++) {
-                if (is_sentence_delimiter(word_buf[i])) {
-                    has_delimiter = 1;
-                    break;
-                }
-            }
+            // Process any remaining \n sequences in the buffer
+            const char* buf_ptr = word_buf;
+            char temp_buf[MAX_WORD_LEN];
+            int temp_idx = 0;
             
-            if (has_delimiter) {
-                // Split word and delimiters
-                int i = 0;
-                while (i < len) {
-                    if (is_sentence_delimiter(word_buf[i])) {
-                        // Save accumulated chars as word (before delimiter)
-                        if (i > 0) {
-                            char word_part[MAX_WORD_LEN];
-                            strncpy(word_part, word_buf, i);
-                            word_part[i] = '\0';
-                            insert_word_into_sentence(working_sentence, actual_index, word_part);
-                            // Set trailing_spaces = 0 since delimiter immediately follows
+            while (*buf_ptr != '\0') {
+                // Check for \n sequence
+                if (*buf_ptr == '\\' && *(buf_ptr + 1) == 'n') {
+                    // Save accumulated part before \n
+                    if (temp_idx > 0) {
+                        temp_buf[temp_idx] = '\0';
+                        
+                        // Check for delimiters in temp_buf
+                        int len = strlen(temp_buf);
+                        int has_delimiter = 0;
+                        for (int i = 0; i < len; i++) {
+                            if (is_sentence_delimiter(temp_buf[i])) {
+                                has_delimiter = 1;
+                                break;
+                            }
+                        }
+                        
+                        if (has_delimiter) {
+                            // Split delimiters
+                            int i = 0;
+                            while (i < len) {
+                                if (is_sentence_delimiter(temp_buf[i])) {
+                                    if (i > 0) {
+                                        char word_part[MAX_WORD_LEN];
+                                        strncpy(word_part, temp_buf, i);
+                                        word_part[i] = '\0';
+                                        insert_word_into_sentence(working_sentence, actual_index, word_part);
+                                        WordNode* inserted = get_word_at_index(working_sentence, actual_index);
+                                        if (inserted) inserted->trailing_spaces = 0;
+                                        actual_index++;
+                                    }
+                                    char delim[2] = {temp_buf[i], '\0'};
+                                    insert_word_into_sentence(working_sentence, actual_index, delim);
+                                    actual_index++;
+                                    
+                                    int remaining = len - i - 1;
+                                    if (remaining > 0) {
+                                        memmove(temp_buf, temp_buf + i + 1, remaining);
+                                        temp_buf[remaining] = '\0';
+                                        len = remaining;
+                                        i = 0;
+                                    } else {
+                                        temp_buf[0] = '\0';
+                                        len = 0;
+                                        break;
+                                    }
+                                } else {
+                                    i++;
+                                }
+                            }
+                            if (len > 0 && temp_buf[0] != '\0') {
+                                insert_word_into_sentence(working_sentence, actual_index, temp_buf);
+                                WordNode* inserted = get_word_at_index(working_sentence, actual_index);
+                                if (inserted) inserted->trailing_spaces = 0;
+                                actual_index++;
+                            }
+                        } else {
+                            // Regular word
+                            insert_word_into_sentence(working_sentence, actual_index, temp_buf);
                             WordNode* inserted = get_word_at_index(working_sentence, actual_index);
                             if (inserted) inserted->trailing_spaces = 0;
                             actual_index++;
                         }
-                        // Save delimiter as separate node
-                        char delim[2] = {word_buf[i], '\0'};
-                        insert_word_into_sentence(working_sentence, actual_index, delim);
+                        temp_idx = 0;
+                    }
+                    
+                    // Insert newline node at the correct position
+                    WordNode* newline_node = create_newline_node();
+                    if (newline_node) {
+                        newline_node->trailing_spaces = 0;
                         
-                        // Set delimiter trailing_spaces based on what's immediately after in buffer
-                        WordNode* delim_node = get_word_at_index(working_sentence, actual_index);
-                        if (delim_node) {
-                            // Check if there's more content immediately after
-                            if (i + 1 < len) {
-                                // More content in this token, no space
-                                delim_node->trailing_spaces = 0;
-                            } else {
-                                // Last character in input, default to 1
-                                delim_node->trailing_spaces = 1;
+                        // Manually insert at actual_index position WITHOUT incrementing word_count
+                        if (actual_index == 0 || working_sentence->head_word == NULL) {
+                            // Insert at head
+                            newline_node->next = working_sentence->head_word;
+                            working_sentence->head_word = newline_node;
+                            if (working_sentence->tail_word == NULL) {
+                                working_sentence->tail_word = newline_node;
+                            }
+                        } else {
+                            // Insert at position actual_index
+                            WordNode* current = working_sentence->head_word;
+                            int pos = 0;
+                            
+                            // Navigate to the node before insertion point
+                            while (current && pos < actual_index - 1) {
+                                current = current->next;
+                                pos++;
+                            }
+                            
+                            if (current) {
+                                newline_node->next = current->next;
+                                current->next = newline_node;
+                                
+                                if (newline_node->next == NULL) {
+                                    working_sentence->tail_word = newline_node;
+                                }
                             }
                         }
-                        
+                        // Note: Do NOT increment word_count for newline nodes
+                        // But DO increment actual_index to maintain correct position
                         actual_index++;
-                        // Move remaining part to start of buffer
-                        int remaining = len - i - 1;
-                        if (remaining > 0) {
-                            memmove(word_buf, word_buf + i + 1, remaining);
-                            word_buf[remaining] = '\0'; // Null-terminate
-                            len = remaining;
-                            i = 0; // Reset to check from start
-                        } else {
-                            word_buf[0] = '\0';
-                            len = 0;
-                            break;
-                        }
-                    } else {
-                        i++;
+                    }
+                    
+                    buf_ptr += 2; // Skip '\' and 'n'
+                    continue;
+                }
+                
+                // Regular character
+                if (temp_idx < MAX_WORD_LEN - 1) {
+                    temp_buf[temp_idx++] = *buf_ptr;
+                }
+                buf_ptr++;
+            }
+            
+            // Handle remaining characters in temp_buf
+            if (temp_idx > 0) {
+                temp_buf[temp_idx] = '\0';
+                
+                // Check for delimiters
+                int len = strlen(temp_buf);
+                int has_delimiter = 0;
+                for (int i = 0; i < len; i++) {
+                    if (is_sentence_delimiter(temp_buf[i])) {
+                        has_delimiter = 1;
+                        break;
                     }
                 }
-                // Save any remaining part after last delimiter
-                if (len > 0 && word_buf[0] != '\0') {
-                    insert_word_into_sentence(working_sentence, actual_index, word_buf);
-                    
-                    // Final word gets default trailing_spaces = 1
-                    WordNode* inserted_node = get_word_at_index(working_sentence, actual_index);
-                    if (inserted_node) {
-                        inserted_node->trailing_spaces = 1;
+                
+                if (has_delimiter) {
+                    // Split delimiters
+                    int i = 0;
+                    while (i < len) {
+                        if (is_sentence_delimiter(temp_buf[i])) {
+                            if (i > 0) {
+                                char word_part[MAX_WORD_LEN];
+                                strncpy(word_part, temp_buf, i);
+                                word_part[i] = '\0';
+                                insert_word_into_sentence(working_sentence, actual_index, word_part);
+                                WordNode* inserted = get_word_at_index(working_sentence, actual_index);
+                                if (inserted) inserted->trailing_spaces = 0;
+                                actual_index++;
+                            }
+                            char delim[2] = {temp_buf[i], '\0'};
+                            insert_word_into_sentence(working_sentence, actual_index, delim);
+                            actual_index++;
+                            
+                            int remaining = len - i - 1;
+                            if (remaining > 0) {
+                                memmove(temp_buf, temp_buf + i + 1, remaining);
+                                temp_buf[remaining] = '\0';
+                                len = remaining;
+                                i = 0;
+                            } else {
+                                temp_buf[0] = '\0';
+                                len = 0;
+                                break;
+                            }
+                        } else {
+                            i++;
+                        }
                     }
-                    
+                    if (len > 0 && temp_buf[0] != '\0') {
+                        insert_word_into_sentence(working_sentence, actual_index, temp_buf);
+                        WordNode* inserted = get_word_at_index(working_sentence, actual_index);
+                        if (inserted) inserted->trailing_spaces = 1;
+                        actual_index++;
+                    }
+                } else {
+                    // Regular word at end
+                    insert_word_into_sentence(working_sentence, actual_index, temp_buf);
+                    WordNode* inserted = get_word_at_index(working_sentence, actual_index);
+                    if (inserted) inserted->trailing_spaces = 1;
                     actual_index++;
                 }
-            } else {
-                // Regular word without delimiter at the end
-                insert_word_into_sentence(working_sentence, actual_index, word_buf);
-                
-                // Only override trailing_spaces if next word is NOT a delimiter
-                WordNode* inserted_node = get_word_at_index(working_sentence, actual_index);
-                if (inserted_node && inserted_node->next) {
-                    // Check if next word is NOT a delimiter before overriding
-                    int next_is_delim = (strlen(inserted_node->next->word) == 1 && 
-                                        is_sentence_delimiter(inserted_node->next->word[0]));
-                    if (!next_is_delim) {
-                        inserted_node->trailing_spaces = 1; // Default for non-delimiter following
-                    }
-                    // If next IS a delimiter, keep the value set by insert_word_into_sentence (0)
-                } else if (inserted_node && !inserted_node->next) {
-                    // No next word, safe to set to 1
-                    inserted_node->trailing_spaces = 1;
-                }
-                
-                actual_index++;
             }
         }
         
@@ -825,8 +1050,12 @@ void print_file_structure(const char* filename, const char* operation) {
             printf("  [%d] word=\"%s\" trailing_spaces=%d", 
                    word_idx, current_word->word, current_word->trailing_spaces);
             
+            // Mark if it's a newline node
+            if (current_word->is_newline) {
+                printf(" (NEWLINE)");
+            }
             // Mark if it's a delimiter
-            if (strlen(current_word->word) == 1 && is_sentence_delimiter(current_word->word[0])) {
+            else if (strlen(current_word->word) == 1 && is_sentence_delimiter(current_word->word[0])) {
                 printf(" (DELIMITER)");
             }
             printf("\n");

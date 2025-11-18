@@ -32,6 +32,7 @@ typedef enum {
 typedef struct WordNode {
     char word[MAX_WORD_LEN];
     int trailing_spaces; // Number of spaces after this word (default 1)
+    int is_newline; // Flag: 1 if this is a newline node ("\n"), 0 otherwise
     struct WordNode *next;
 } WordNode;
 

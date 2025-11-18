@@ -17,9 +17,25 @@ WordNode* create_word_node(const char* word) {
     strncpy(newNode->word, word, MAX_WORD_LEN - 1);
     newNode->word[MAX_WORD_LEN - 1] = '\0';
     newNode->trailing_spaces = 1; // Default: single space after word
+    newNode->is_newline = 0; // Default: not a newline node
     newNode->next = NULL;
     return newNode;
 }
+
+// Create a special newline word node
+WordNode* create_newline_node() {
+    WordNode* newNode = (WordNode*)malloc(sizeof(WordNode));
+    if (!newNode) {
+        perror("Failed to allocate newline WordNode");
+        return NULL;
+    }
+    strcpy(newNode->word, "\\n"); // Store literal "\n" string
+    newNode->trailing_spaces = 0; // Newlines have no trailing spaces by default
+    newNode->is_newline = 1; // Mark as newline node
+    newNode->next = NULL;
+    return newNode;
+}   
+
 
 void free_word_list(WordNode* head) {
     WordNode* current = head;
@@ -74,14 +90,22 @@ void free_sentence_list(SentenceNode* head) {
 }
 
 WordNode* get_word_at_index(SentenceNode* sentence, int index) {
-    if (!sentence || index < 0 || index >= sentence->word_count) {
+    if (!sentence || index < 0) {
         return NULL;
     }
     WordNode* current = sentence->head_word;
-    for (int i = 0; i < index; i++) {
+    int count = 0;
+    while (current) {
+        // Skip newline nodes - they don't count towards word indices
+        if (!current->is_newline) {
+            if (count == index) {
+                return current;
+            }
+            count++;
+        }
         current = current->next;
     }
-    return current;
+    return NULL; // Index out of range
 }
 
 void insert_word_into_sentence(SentenceNode* sentence, int index, const char* word) {
@@ -191,14 +215,16 @@ void replace_word_in_sentence(SentenceNode* sentence, int index, const char* new
 char* sentence_to_string(SentenceNode* sentence) {
     if (!sentence) return strdup(""); // Return empty string if sentence is null
 
-    // Estimate initial buffer size (sum of word lengths + spaces)
+    // Estimate initial buffer size (sum of word lengths + spaces + newlines)
     size_t buffer_size = 0;
     WordNode* current_word = sentence->head_word;
     while (current_word) {
-        buffer_size += strlen(current_word->word);
-        if (current_word->next) {
-            buffer_size += current_word->trailing_spaces; // Add actual trailing spaces
+        if (current_word->is_newline) {
+            buffer_size += 1; // Newline becomes actual '\n' character (1 byte)
+        } else {
+            buffer_size += strlen(current_word->word);
         }
+        buffer_size += current_word->trailing_spaces; // Add trailing spaces
         current_word = current_word->next;
     }
 
@@ -208,18 +234,29 @@ char* sentence_to_string(SentenceNode* sentence) {
         return strdup("");
     }
     result[0] = '\0';
+    size_t result_pos = 0;
 
     current_word = sentence->head_word;
     while (current_word) {
-        strcat(result, current_word->word);
-        if (current_word->next) {
-            // Add the exact number of spaces
-            for (int i = 0; i < current_word->trailing_spaces; i++) {
-                strcat(result, " ");
+        if (current_word->is_newline) {
+            // This is a newline node - output actual newline character
+            result[result_pos++] = '\n';
+        } else {
+            // Regular word - copy it as-is
+            const char* word_ptr = current_word->word;
+            while (*word_ptr) {
+                result[result_pos++] = *word_ptr++;
             }
         }
+        
+        // Add trailing spaces (if any)
+        for (int i = 0; i < current_word->trailing_spaces; i++) {
+            result[result_pos++] = ' ';
+        }
+        
         current_word = current_word->next;
     }
+    result[result_pos] = '\0';
     return result;
 }
 
@@ -363,12 +400,13 @@ char* file_content_to_string(FileContent* file_content) {
     }
 
     // First pass to calculate total length
+    // Use generous estimate since \n sequences expand
     size_t total_len = 0;
     SentenceNode* current_sentence = file_content->head_sentence;
     while (current_sentence) {
         WordNode* current_word = current_sentence->head_word;
         while (current_word) {
-            total_len += strlen(current_word->word);
+            total_len += strlen(current_word->word) * 2; // Generous for \n expansion
             if (current_word->next) {
                 total_len += current_word->trailing_spaces;
             }
@@ -424,7 +462,14 @@ int count_words_in_file_content(FileContent* file_content) {
     int count = 0;
     SentenceNode* current_sentence = file_content->head_sentence;
     while (current_sentence) {
-        count += current_sentence->word_count;
+        // Count only real words, excluding newline nodes
+        WordNode* current_word = current_sentence->head_word;
+        while (current_word) {
+            if (!current_word->is_newline) {
+                count++;
+            }
+            current_word = current_word->next;
+        }
         current_sentence = current_sentence->next;
     }
     return count;
@@ -493,24 +538,34 @@ int is_sentence_delimiter(char c) {
 
 // Helper to count non-delimiter words in a sentence (for WRITE validation)
 // Excludes word nodes that contain only a single delimiter character
+// Helper to count non-delimiter words in a sentence (for WRITE validation)
+// Excludes word nodes that contain only a single delimiter character
 int count_non_delimiter_words(SentenceNode* sentence) {
     if (!sentence) return 0;
     
     int count = 0;
-    WordNode* current = sentence->head_word;
+    WordNode* curr = sentence->head_word;
     
-    while (current) {
-        // Check if this word node is ONLY a delimiter (single character that is a delimiter)
-        if (strlen(current->word) == 1 && is_sentence_delimiter(current->word[0])) {
-            // This is a delimiter-only node, don't count it
-        } else {
-            // This is a regular word (possibly with delimiter attached), count it
-            count++;
+    while (curr) {
+        // Skip delimiter-only nodes and newline nodes
+        if (strlen(curr->word) == 1 && is_sentence_delimiter(curr->word[0])) {
+            curr = curr->next;
+            continue;
         }
-        current = current->next;
+        if (curr->is_newline) {
+            curr = curr->next;
+            continue;
+        }
+        count++;
+        curr = curr->next;
     }
     
     return count;
+}
+
+// Helper to check if a word node is a newline node
+int is_newline_node(WordNode* node) {
+    return node && node->is_newline;
 }
 
 FileContent* parse_string_to_file_content(const char* raw_content) {
@@ -535,8 +590,76 @@ FileContent* parse_string_to_file_content(const char* raw_content) {
     last_was_delimiter = last_was_delimiter;
     
     while (*ptr != '\0') {
-        if (*ptr == ' ' || *ptr == '\n' || *ptr == '\t') {
-            // Whitespace character
+        // Check for literal "\n" sequence in the input (backslash followed by 'n')
+        if (*ptr == '\\' && *(ptr + 1) == 'n') {
+            // Found literal \n in input - treat as newline word node
+            if (word_idx > 0) {
+                // Save current word first
+                word_buffer[word_idx] = '\0';
+                
+                // Check if word ends with delimiter - if so, split it
+                int word_len = strlen(word_buffer);
+                if (word_len > 0 && is_sentence_delimiter(word_buffer[word_len - 1])) {
+                    // Split: word without delimiter + delimiter as separate node
+                    if (word_len > 1) {
+                        char word_part[MAX_WORD_LEN];
+                        strncpy(word_part, word_buffer, word_len - 1);
+                        word_part[word_len - 1] = '\0';
+                        add_word_to_sentence(current_sentence, word_part);
+                        if (current_sentence->tail_word) {
+                            current_sentence->tail_word->trailing_spaces = 0; // No space before delimiter
+                        }
+                    }
+                    // Add delimiter as separate node
+                    char delim[2] = {word_buffer[word_len - 1], '\0'};
+                    add_word_to_sentence(current_sentence, delim);
+                    
+                    // End current sentence and start new one
+                    add_sentence_to_file(file_content, current_sentence);
+                    current_sentence = create_sentence_node();
+                    if (!current_sentence) {
+                        free_file_content(file_content);
+                        return NULL;
+                    }
+                    last_was_delimiter = 1; // Mark that we just ended with delimiter
+                } else {
+                    // Regular word - set trailing_spaces to 0 before newline
+                    add_word_to_sentence(current_sentence, word_buffer);
+                    if (current_sentence->tail_word) {
+                        current_sentence->tail_word->trailing_spaces = 0; // No space before \n
+                    }
+                    last_was_delimiter = 0; // Reset flag
+                }
+                word_idx = 0;
+            } else if (current_sentence->tail_word) {
+                // No current word being built, but set previous word's trailing_spaces
+                // based on space_count before the \n
+                if (space_count > 0) {
+                    current_sentence->tail_word->trailing_spaces = space_count;
+                }
+            }
+            
+            // Create and add special newline node
+            WordNode* newline_node = create_newline_node();
+            if (newline_node) {
+                // Set trailing spaces based on what comes after \n
+                newline_node->trailing_spaces = space_count > 0 ? space_count : 0;
+                
+                // Manually add to sentence (to avoid incrementing word_count)
+                if (current_sentence->head_word == NULL) {
+                    current_sentence->head_word = newline_node;
+                    current_sentence->tail_word = newline_node;
+                } else {
+                    current_sentence->tail_word->next = newline_node;
+                    current_sentence->tail_word = newline_node;
+                }
+                // Do NOT increment word_count for newline nodes
+            }
+            
+            space_count = 0;
+            ptr += 2; // Skip both '\' and 'n'
+        } else if (*ptr == ' ' || *ptr == '\t') {
+            // Space or tab character
             if (word_idx > 0) {
                 // We have a word to save
                 word_buffer[word_idx] = '\0';

@@ -7,6 +7,7 @@
 
 // --- Word Node Functions ---
 WordNode* create_word_node(const char* word);
+WordNode* create_newline_node(); // Create a special newline word node
 void free_word_list(WordNode* head);
 
 // --- Sentence Node Functions ---
@@ -42,6 +43,9 @@ int is_sentence_delimiter(char c);
 
 // Helper to count non-delimiter words in a sentence (for WRITE validation)
 int count_non_delimiter_words(SentenceNode* sentence);
+
+// Helper to check if a word node is a newline node
+int is_newline_node(WordNode* node);
 
 // --- Path Manipulation Utilities (for folder hierarchy) ---
 // Normalizes a path (removes redundant slashes, handles relative paths)
