@@ -9,13 +9,33 @@
 #include "../common/common.h"
 #include "client_utils.h"
 
-int main() {
+int main(int argc, char *argv[]) {
     int nm_sock;
     struct sockaddr_in nm_addr;
     char username[MAX_USERNAME_LEN];
     char message[MAX_MSG_LEN];
     char user_input[MAX_MSG_LEN];
     char server_reply[MAX_MSG_LEN];
+    char nm_ip[INET_ADDRSTRLEN];
+
+    // Parse command-line arguments
+    if (argc > 2) {
+        fprintf(stderr, "Usage: %s [nm_ip]\n", argv[0]);
+        fprintf(stderr, "  [nm_ip] : Name Server IP (default: 127.0.0.1)\n");
+        fprintf(stderr, "Example: %s\n", argv[0]);
+        fprintf(stderr, "Example: %s 192.168.1.100\n", argv[0]);
+        return 1;
+    }
+
+    // Name Server IP (default to localhost)
+    if (argc == 2) {
+        strncpy(nm_ip, argv[1], INET_ADDRSTRLEN - 1);
+        nm_ip[INET_ADDRSTRLEN - 1] = '\0';
+    } else {
+        strcpy(nm_ip, "127.0.0.1");
+    }
+
+    printf("Connecting to Name Server at %s:%d\n", nm_ip, NM_PORT);
 
     printf("Enter your username: ");
     fgets(username, MAX_USERNAME_LEN, stdin);
@@ -28,7 +48,7 @@ int main() {
 
     nm_addr.sin_family = AF_INET;
     nm_addr.sin_port = htons(NM_PORT);
-    if(inet_pton(AF_INET, NM_IP, &nm_addr.sin_addr) <= 0) {
+    if(inet_pton(AF_INET, nm_ip, &nm_addr.sin_addr) <= 0) {
         perror("Invalid address"); close(nm_sock); return 1;
     }
 

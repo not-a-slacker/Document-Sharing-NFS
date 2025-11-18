@@ -145,6 +145,7 @@ void send_response(int sock, ErrorCode code, const char* message); // Helper for
 void update_file_metadata(FileInfo* file); // Helper to update file metadata from storage server
 FileInfo* get_file_with_cache(const char* filename); // Helper to get file with caching
 void format_time_offset(time_t t, const char* fmt, char* buf, size_t bufsize); // Format time with +5.5 hour offset
+StorageServerInfo* get_storage_server_for_path(const char* path); // Get SS for a path based on folder hierarchy
 
 // Command handlers
 void handle_client_register(int sock, const char* buffer, char* current_user);
@@ -460,15 +461,21 @@ void handle_create(int sock, const char* buffer, const char* user) {
         return;
     }
 
-    pthread_mutex_lock(&ss_list_lock);
-    if (ss_count == 0) {
+    // Check if file is in a folder - if so, use the same SS as the folder
+    StorageServerInfo* target_ss = get_storage_server_for_path(filename);
+    
+    if (!target_ss) {
+        // No parent folder found, use round-robin to select SS
+        pthread_mutex_lock(&ss_list_lock);
+        if (ss_count == 0) {
+            pthread_mutex_unlock(&ss_list_lock);
+            send_response(sock, ERR_SS_UNAVAILABLE, "No storage servers available.");
+            return;
+        }
+        target_ss = ss_list[next_ss_idx];
+        next_ss_idx = (next_ss_idx + 1) % ss_count;
         pthread_mutex_unlock(&ss_list_lock);
-        send_response(sock, ERR_SS_UNAVAILABLE, "No storage servers available.");
-        return;
     }
-    StorageServerInfo* target_ss = ss_list[next_ss_idx];
-    next_ss_idx = (next_ss_idx + 1) % ss_count;
-    pthread_mutex_unlock(&ss_list_lock);
 
     char req_msg[MAX_MSG_LEN];
     snprintf(req_msg, sizeof(req_msg), "%s %s", REQ_CREATE, filename);
@@ -880,6 +887,44 @@ void format_time_offset(time_t t, const char* fmt, char* buf, size_t bufsize) {
     }
     strftime(buf, bufsize, fmt, &tm_buf);
 }
+
+// Helper function to get storage server for a path (based on folder hierarchy)
+StorageServerInfo* get_storage_server_for_path(const char* path) {
+    // Check if path contains a folder
+    char path_copy[MAX_PATH_LEN];
+    strncpy(path_copy, path, MAX_PATH_LEN - 1);
+    path_copy[MAX_PATH_LEN - 1] = '\0';
+    
+    printf("DEBUG: get_storage_server_for_path('%s')\n", path);
+    
+    // Try to find which SS owns this path by checking parent folders
+    char* slash = strrchr(path_copy, '/');
+    while (slash) {
+        *slash = '\0';  // Truncate to parent folder
+        
+        printf("DEBUG: Checking parent folder '%s'\n", path_copy);
+        
+        // Check if this folder exists in folder_map
+        StorageServerInfo* ss = (StorageServerInfo*)hm_get(folder_map, path_copy);
+        if (ss) {
+            printf("DEBUG: Found SS %s:%d for folder '%s'\n", ss->ip_addr, ss->client_port, path_copy);
+            return ss;  // Found the SS that owns this folder hierarchy
+        }
+        
+        // Also check if there's a file at this path (maybe it's a file's folder)
+        FileInfo* file = (FileInfo*)hm_get(file_map, path_copy);
+        if (file) {
+            printf("DEBUG: Found file at '%s', using its SS\n", path_copy);
+            return hm_get(ss_map, file->ss_key);
+        }
+        
+        slash = strrchr(path_copy, '/');
+    }
+    
+    printf("DEBUG: No parent folder found, will use round-robin\n");
+    // No parent folder found - return NULL (will use round-robin)
+    return NULL;
+}
  
 // Helper function to get file with caching
 FileInfo* get_file_with_cache(const char* filename) {
@@ -1122,16 +1167,21 @@ void handle_create_folder(int sock, const char* buffer, const char* user) {
         return;
     }
 
-    // Select a storage server for the folder
-    pthread_mutex_lock(&ss_list_lock);
-    if (ss_count == 0) {
+    // Check if folder is in a parent folder - if so, use the same SS as parent
+    StorageServerInfo* target_ss = get_storage_server_for_path(normalized_folder);
+    
+    if (!target_ss) {
+        // No parent folder found, use round-robin to select SS
+        pthread_mutex_lock(&ss_list_lock);
+        if (ss_count == 0) {
+            pthread_mutex_unlock(&ss_list_lock);
+            send_response(sock, ERR_SS_UNAVAILABLE, "No storage servers available.");
+            return;
+        }
+        target_ss = ss_list[next_ss_idx];
+        next_ss_idx = (next_ss_idx + 1) % ss_count;
         pthread_mutex_unlock(&ss_list_lock);
-        send_response(sock, ERR_SS_UNAVAILABLE, "No storage servers available.");
-        return;
     }
-    StorageServerInfo* target_ss = ss_list[next_ss_idx];
-    next_ss_idx = (next_ss_idx + 1) % ss_count;
-    pthread_mutex_unlock(&ss_list_lock);
 
     // Send folder creation request to SS
     char req_msg[MAX_MSG_LEN];
@@ -1159,7 +1209,8 @@ void handle_create_folder(int sock, const char* buffer, const char* user) {
         hm_put(folder_map, normalized_folder, target_ss);
         
         send_response(sock, ERR_NONE, "Folder created successfully!");
-        printf("INFO: Folder '%s' created by '%s' on SS %s.\n", normalized_folder, user, target_ss->ip_addr);
+        printf("INFO: Folder '%s' created by '%s' on SS %s:%d.\n", 
+               normalized_folder, user, target_ss->ip_addr, target_ss->client_port);
     } else {
         send_response(sock, ERR_INTERNAL_SERVER_ERROR, "Storage server failed to create folder.");
         printf("WARN: SS failed to create folder '%s'.\n", normalized_folder);
@@ -1234,17 +1285,220 @@ void handle_move(int sock, const char* buffer, const char* user) {
         return;
     }
 
-    // Get storage server
-    StorageServerInfo* target_ss = hm_get(ss_map, file->ss_key);
-    if (!target_ss) {
+    // Get source storage server
+    StorageServerInfo* source_ss = hm_get(ss_map, file->ss_key);
+    if (!source_ss) {
         send_response(sock, ERR_SS_UNAVAILABLE, "Storage server for file is offline.");
         return;
     }
 
-    // Send move request to SS
+    // Get destination storage server (which SS owns the destination folder)
+    StorageServerInfo* dest_ss = get_storage_server_for_path(new_filename);
+    if (!dest_ss) {
+        dest_ss = (StorageServerInfo*)hm_get(folder_map, normalized_folder);
+    }
+    
+    if (!dest_ss) {
+        send_response(sock, ERR_FOLDER_NOT_FOUND, "Destination folder does not exist. Create it with CREATEFOLDER first.");
+        return;
+    }
+
+    printf("DEBUG: Moving '%s' from SS %s:%d to folder on SS %s:%d\n",
+           filename, source_ss->ip_addr, source_ss->client_port,
+           dest_ss->ip_addr, dest_ss->client_port);
+
+    // Check if this is a cross-SS move
+    if (strcmp(source_ss->ip_addr, dest_ss->ip_addr) != 0 || 
+        source_ss->client_port != dest_ss->client_port) {
+        printf("INFO: Cross-SS move detected. Will copy file content.\n");
+        
+        // Step 1: Get file content from source SS
+        char get_content_req[MAX_MSG_LEN];
+        snprintf(get_content_req, sizeof(get_content_req), "%s %s", REQ_GET_CONTENT, filename);
+        
+        if (send(source_ss->nm_socket_fd, get_content_req, strlen(get_content_req), 0) < 0) {
+            send_response(sock, ERR_INTERNAL_SERVER_ERROR, "Failed to read file from source SS.");
+            return;
+        }
+        
+        char content_resp[MAX_MSG_LEN * 4];
+        int content_size = recv(source_ss->nm_socket_fd, content_resp, sizeof(content_resp) - 1, 0);
+        if (content_size <= 0) {
+            send_response(sock, ERR_INTERNAL_SERVER_ERROR, "Failed to retrieve file content from source SS.");
+            return;
+        }
+        content_resp[content_size] = '\0';
+        
+        // Check if retrieval was successful
+        if (strncmp(content_resp, "SUCCESS", 7) != 0) {
+            send_response(sock, ERR_INTERNAL_SERVER_ERROR, "Source SS failed to read file.");
+            return;
+        }
+        
+        // Extract content (after "SUCCESS\n")
+        char* file_content = strchr(content_resp, '\n');
+        if (!file_content) {
+            send_response(sock, ERR_INTERNAL_SERVER_ERROR, "Invalid response from source SS.");
+            return;
+        }
+        file_content++; // Skip the newline
+        
+        size_t content_length = strlen(file_content);
+        printf("DEBUG: Retrieved %zu bytes of content from source SS\n", content_length);
+        
+        // Step 2: Create file on destination SS with content
+        char create_req[MAX_MSG_LEN * 2];
+        int req_len = snprintf(create_req, sizeof(create_req), "%s %s\n%s", 
+                               REQ_CREATE_WITH_CONTENT, new_filename, file_content);
+        
+        if (send(dest_ss->nm_socket_fd, create_req, req_len, 0) < 0) {
+            send_response(sock, ERR_INTERNAL_SERVER_ERROR, "Failed to create file on destination SS.");
+            return;
+        }
+        
+        char create_resp[MAX_MSG_LEN];
+        int create_size = recv(dest_ss->nm_socket_fd, create_resp, sizeof(create_resp) - 1, 0);
+        if (create_size <= 0 || strncmp(create_resp, "SUCCESS", 7) != 0) {
+            send_response(sock, ERR_INTERNAL_SERVER_ERROR, "Destination SS failed to create file with content.");
+            printf("WARN: Dest SS response: %.*s\n", create_size, create_resp);
+            return;
+        }
+        
+        printf("DEBUG: Successfully created file on destination SS with content\n");
+        
+        // Step 2.5: Migrate all checkpoints if any exist
+        if (file->checkpoint_count > 0) {
+            printf("INFO: Migrating %d checkpoint(s) to destination SS\n", file->checkpoint_count);
+            
+            for (int i = 0; i < file->checkpoint_count; i++) {
+                const char* tag = file->checkpoints[i].tag;
+                printf("DEBUG: Migrating checkpoint '%s'...\n", tag);
+                
+                // Get checkpoint content from source SS
+                char get_cp_req[MAX_MSG_LEN];
+                snprintf(get_cp_req, sizeof(get_cp_req), "%s %s %s", 
+                        REQ_GET_CHECKPOINT, filename, tag);
+                
+                printf("DEBUG: Sending REQ_GET_CHECKPOINT to source SS...\n");
+                if (send(source_ss->nm_socket_fd, get_cp_req, strlen(get_cp_req), 0) < 0) {
+                    printf("WARN: Failed to request checkpoint '%s' from source SS\n", tag);
+                    continue;
+                }
+                
+                printf("DEBUG: Waiting for checkpoint response from source SS...\n");
+                char cp_resp[MAX_MSG_LEN * 4];
+                int cp_size = recv(source_ss->nm_socket_fd, cp_resp, sizeof(cp_resp) - 1, 0);
+                printf("DEBUG: Received %d bytes from source SS\n", cp_size);
+                
+                if (cp_size <= 0 || strncmp(cp_resp, "SUCCESS", 7) != 0) {
+                    printf("WARN: Failed to retrieve checkpoint '%s' from source SS (size=%d)\n", tag, cp_size);
+                    if (cp_size > 0) {
+                        cp_resp[cp_size] = '\0';
+                        printf("WARN: Response was: %s\n", cp_resp);
+                    }
+                    continue;
+                }
+                cp_resp[cp_size] = '\0';
+                printf("DEBUG: Checkpoint response: %.*s\n", (cp_size > 50 ? 50 : cp_size), cp_resp);
+                
+                // Extract checkpoint content (after "SUCCESS\n")
+                char* cp_content = strchr(cp_resp, '\n');
+                if (!cp_content) {
+                    printf("WARN: Invalid checkpoint response format\n");
+                    continue;
+                }
+                cp_content++; // Skip the newline
+                size_t cp_content_len = strlen(cp_content);
+                
+                // Create checkpoint on destination SS
+                // Format: REQ_CREATE_CHECKPOINT_WITH_CONTENT <filename> <tag>\n<content>
+                char create_cp_req[MAX_MSG_LEN * 4];
+                int cp_req_len = snprintf(create_cp_req, sizeof(create_cp_req), 
+                                         "%s %s %s\n%s", 
+                                         REQ_CREATE_CHECKPOINT_WITH_CONTENT, 
+                                         new_filename, tag, cp_content);
+                
+                printf("DEBUG: Sending checkpoint to dest SS (req_len=%d)...\n", cp_req_len);
+                // Send command and content together
+                if (send(dest_ss->nm_socket_fd, create_cp_req, cp_req_len, 0) < 0) {
+                    printf("WARN: Failed to send checkpoint create request to dest SS\n");
+                    continue;
+                }
+                
+                printf("DEBUG: Waiting for response from dest SS...\n");
+                char create_cp_resp[MAX_MSG_LEN];
+                int create_cp_size = recv(dest_ss->nm_socket_fd, create_cp_resp, 
+                                         sizeof(create_cp_resp) - 1, 0);
+                printf("DEBUG: Received %d bytes from dest SS\n", create_cp_size);
+                
+                if (create_cp_size <= 0 || strncmp(create_cp_resp, "SUCCESS", 7) != 0) {
+                    printf("WARN: Failed to create checkpoint '%s' on dest SS (size=%d)\n", tag, create_cp_size);
+                    if (create_cp_size > 0) {
+                        create_cp_resp[create_cp_size] = '\0';
+                        printf("WARN: Response was: %s\n", create_cp_resp);
+                    }
+                    continue;
+                }
+                
+                printf("DEBUG: Successfully migrated checkpoint '%s'\n", tag);
+                
+                // Delete checkpoint from source SS
+                char delete_cp_req[MAX_MSG_LEN];
+                snprintf(delete_cp_req, sizeof(delete_cp_req), "%s %s %s", 
+                        REQ_DELETE_CHECKPOINT, filename, tag);
+                
+                if (send(source_ss->nm_socket_fd, delete_cp_req, strlen(delete_cp_req), 0) >= 0) {
+                    char delete_cp_resp[MAX_MSG_LEN];
+                    recv(source_ss->nm_socket_fd, delete_cp_resp, sizeof(delete_cp_resp) - 1, 0);
+                }
+            }
+            
+            printf("INFO: Checkpoint migration completed\n");
+        }
+        
+        // Step 3: Delete file from source SS
+        char delete_req[MAX_MSG_LEN];
+        snprintf(delete_req, sizeof(delete_req), "%s %s", REQ_DELETE, filename);
+        
+        printf("DEBUG: Sending DELETE request to source SS for '%s'\n", filename);
+        if (send(source_ss->nm_socket_fd, delete_req, strlen(delete_req), 0) < 0) {
+            printf("WARN: Failed to send DELETE request to source SS\n");
+        } else {
+            printf("DEBUG: Waiting for DELETE response from source SS...\n");
+            char delete_resp[MAX_MSG_LEN];
+            int del_size = recv(source_ss->nm_socket_fd, delete_resp, sizeof(delete_resp) - 1, 0);
+            if (del_size > 0) {
+                delete_resp[del_size] = '\0';
+                printf("DEBUG: DELETE response: %s\n", delete_resp);
+            } else {
+                printf("WARN: No response from source SS for DELETE (size=%d)\n", del_size);
+            }
+        }
+        
+        // Update metadata
+        cache_invalidate(filename);
+        hm_remove(file_map, filename);
+        strncpy(file->filename, new_filename, MAX_PATH_LEN - 1);
+        file->filename[MAX_PATH_LEN - 1] = '\0';
+        
+        // Update SS key to point to destination SS
+        snprintf(file->ss_key, sizeof(file->ss_key), "%s:%d", dest_ss->ip_addr, dest_ss->client_port);
+        
+        hm_put(file_map, new_filename, file);
+        cache_put(new_filename, file);
+        
+        send_response(sock, ERR_NONE, "File moved successfully across storage servers with content preserved!");
+        printf("INFO: Cross-SS move completed: '%s' -> '%s' from SS %s:%d to SS %s:%d\n", 
+               filename, new_filename,
+               source_ss->ip_addr, source_ss->client_port,
+               dest_ss->ip_addr, dest_ss->client_port);
+        return;
+    }
+
+    // Same-SS move: just rename
     char req_msg[MAX_MSG_LEN];
     snprintf(req_msg, sizeof(req_msg), "%s %s %s", REQ_MOVE, filename, new_filename);
-    if (send(target_ss->nm_socket_fd, req_msg, strlen(req_msg), 0) < 0) {
+    if (send(source_ss->nm_socket_fd, req_msg, strlen(req_msg), 0) < 0) {
         perror("Send move request to SS failed");
         send_response(sock, ERR_INTERNAL_SERVER_ERROR, "Failed to communicate with storage server.");
         return;
@@ -1252,7 +1506,7 @@ void handle_move(int sock, const char* buffer, const char* user) {
 
     // Wait for SS confirmation
     char ss_resp[MAX_MSG_LEN];
-    int read_size = recv(target_ss->nm_socket_fd, ss_resp, sizeof(ss_resp) - 1, 0);
+    int read_size = recv(source_ss->nm_socket_fd, ss_resp, sizeof(ss_resp) - 1, 0);
     if (read_size <= 0) {
         send_response(sock, ERR_INTERNAL_SERVER_ERROR, "No response from storage server.");
         return;
@@ -1356,7 +1610,7 @@ void handle_view_folder(int sock, const char* buffer, const char* user) {
                     
                     if (!already_listed && subfolder_idx < 100) {
                         strcpy(subfolders[subfolder_idx++], subfolder_name);
-                        char folder_line[512];
+                        char folder_line[1024];
                         snprintf(folder_line, sizeof(folder_line), "  📁 %s/\n", subfolder_name);
                         if (strlen(subfolder_list) + strlen(folder_line) < sizeof(subfolder_list) - 100) {
                             strcat(subfolder_list, folder_line);
@@ -1395,7 +1649,7 @@ void handle_view_folder(int sock, const char* buffer, const char* user) {
                     
                     if (!already_listed && subfolder_idx < 100) {
                         strcpy(subfolders[subfolder_idx++], rest);
-                        char folder_line[512];
+                        char folder_line[1024];
                         snprintf(folder_line, sizeof(folder_line), "  📁 %s/\n", rest);
                         if (strlen(subfolder_list) + strlen(folder_line) < sizeof(subfolder_list) - 100) {
                             strcat(subfolder_list, folder_line);
@@ -1540,7 +1794,7 @@ void handle_view_requests(int sock, const char* buffer, const char* user) {
     } else {
         for (int i = 0; i < file->request_count; i++) {
             AccessRequest* req = &file->pending_requests[i];
-            char line[256];
+            char line[512];
             char time_buf[64];
             struct tm* tm_info = localtime(&req->request_time);
             strftime(time_buf, sizeof(time_buf), "%Y-%m-%d %H:%M:%S", tm_info);
@@ -1915,7 +2169,7 @@ void handle_list_checkpoints(int sock, const char* buffer, const char* user) {
         strcat(response, "  (no checkpoints)\n");
     } else {
         for (int i = 0; i < file->checkpoint_count; i++) {
-            char checkpoint_line[256];
+            char checkpoint_line[512];
             char time_str[64];
             strftime(time_str, sizeof(time_str), "%Y-%m-%d %H:%M:%S", 
                     localtime(&file->checkpoints[i].created_at));

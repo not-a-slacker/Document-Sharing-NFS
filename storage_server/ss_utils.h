@@ -5,7 +5,7 @@
 
 #include "../common/common.h"
 #include "../name_server/ns_utils.h" // Re-use the HashMap implementation
-#define STORAGE_DIR "ss_storage_9090" // <-- ADD THIS LINE HERE
+// STORAGE_DIR is now passed as command-line argument (removed define)
 
 // Structure to hold a file's content and its backup for UNDO
 typedef struct {

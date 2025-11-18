@@ -13,6 +13,7 @@
 
 // --- Global Data Definition ---
 HashMap* file_cache;
+extern char global_storage_dir[MAX_PATH_LEN]; // Declared in storage_server.c
 
 // --- Core Utility Functions Implementation ---
 
@@ -690,7 +691,7 @@ void handle_client_write(int client_sock, const char* filename, int sentence_num
 
     // Persist changes to disk
     char filepath[MAX_PATH_LEN];
-    snprintf(filepath, sizeof(filepath), "%s/%s", STORAGE_DIR, filename); 
+    snprintf(filepath, sizeof(filepath), "%s/%s", global_storage_dir, filename);
     
     // Debug: Print file structure after WRITE
     print_file_structure(filename, "WRITE");
@@ -736,7 +737,7 @@ void handle_client_undo(int client_sock, const char* filename) {
 
     // Persist the reverted content to disk
     char filepath[MAX_PATH_LEN];
-    snprintf(filepath, sizeof(filepath), "%s/%s", STORAGE_DIR, filename);
+    snprintf(filepath, sizeof(filepath), "%s/%s", global_storage_dir, filename);
 
     if (save_file_to_disk(filepath, file) == 0) {
         send(client_sock, "SUCCESS Undo successful.\n", 25, 0);
